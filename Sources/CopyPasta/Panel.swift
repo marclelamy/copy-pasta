@@ -109,7 +109,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var panel: Panel!
     private var keyMonitor: Any?
     private var lastToggle = Date.distantPast
-    private var lastClick: (id: Int64, at: Date, location: NSPoint)?
+    private var lastClick: (items: [ClipItem], at: Date, location: NSPoint)?
     /// The ••• menu is open (set around its popUp): it takes the key focus while it's up,
     /// which must not count as clicking away. (Not from NSMenu's tracking notifications:
     /// those come for every menu in the app, and a missed "ended" left the panel stuck open.)
@@ -416,11 +416,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // MARK: - Actions (also called from DrawerView)
 
-    /// Card clicks: shift extends the selection, a double-click pastes. One tap gesture
-    /// plus our own double-click check, because SwiftUI's double+single tap pair holds
-    /// every single click back for the double-click interval. The second click is matched
-    /// by screen position, not by the card under it: the first click scrolls its card to
-    /// the center, so by then a neighbouring card may have slid under the pointer.
+    /// Card clicks: shift extends the selection, a double-click pastes (the whole selection
+    /// if the card is in it, as Finder opens them all). One tap gesture plus our own
+    /// double-click check, because SwiftUI's double+single tap pair holds every single
+    /// click back for the double-click interval. The second click is matched by screen
+    /// position, not by the card under it: the first click scrolls its card to the
+    /// center, so by then a neighbouring card may have slid under the pointer.
     func cardClicked(at index: Int) {
         guard state.items.indices.contains(index) else { return }
         let now = Date()
@@ -428,15 +429,14 @@ final class PanelController: NSObject, NSWindowDelegate {
         if let last = lastClick, now.timeIntervalSince(last.at) < NSEvent.doubleClickInterval,
            abs(location.x - last.location.x) <= 4, abs(location.y - last.location.y) <= 4 {
             lastClick = nil
-            if let item = state.items.first(where: { $0.id == last.id }) { paste([item]) }
+            paste(last.items)
             return
         }
-        lastClick = (state.items[index].id, now, location)
-        if NSEvent.modifierFlags.contains(.shift) {
-            state.extend(to: index)
-        } else {
-            state.selectSingle(index)
-        }
+        let shift = NSEvent.modifierFlags.contains(.shift)
+        if shift { state.extend(to: index) }
+        // Taken before a plain click collapses the selection to this card.
+        lastClick = (targets(forCardAt: index), now, location)
+        if !shift { state.selectSingle(index) }
     }
 
     /// Enter: paste the whole selection.
