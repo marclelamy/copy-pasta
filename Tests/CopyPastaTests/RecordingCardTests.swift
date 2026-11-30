@@ -10,7 +10,10 @@ final class RecordingCardTests: XCTestCase {
     func testPrimaryAction() {
         XCTAssertEqual(card(.failed).primary?.action, .retry)
         XCTAssertEqual(card(.failed, keyMissing: true).primary?.action, .addKey)
-        XCTAssertEqual(card(.failed, audio: 0, text: "half a sentence").primary?.action, .copyDraft)
+        XCTAssertNil(card(.failed, audio: 0, text: "half a sentence").primary)
+        XCTAssertTrue(card(.failed, audio: 0, text: "half a sentence").hasBackupText)   // ⏎ pastes it
+        XCTAssertEqual(card(.notSent, text: "live words").primary?.action, .send)       // still reaches the final
+        XCTAssertFalse(card(.transcribed, text: "done").hasBackupText)
         XCTAssertNil(card(.failed, audio: 0).primary)
         XCTAssertEqual(card(.notSent).primary?.action, .send)
         XCTAssertNil(card(.transcribed, text: "done").primary)

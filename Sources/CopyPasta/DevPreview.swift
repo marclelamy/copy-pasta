@@ -214,9 +214,14 @@ enum DevPreview {
         let tooShort = RecordingCard(createdAt: ago(30 * hour), status: .notSent, duration: 1,
                                      message: "Too short to send. The audio was kept.", audioBytes: 18_000)
         let silent = RecordingCard(createdAt: ago(50 * hour), status: .failed, duration: 0,
-                                   text: "remind me to call the bank about the",
                                    message: "The microphone only sent silence.", audioBytes: 0, inputDevice: "AirPods Pro")
-        let strip = [working, sam, timeout, prompt, noKey, tooShort, silent]
+        let liveTimeout = RecordingCard(createdAt: ago(3 * min), status: .failed, duration: 12,
+                                        text: "Why would you only do it two minutes after it starts and not directly when it starts? When it starts should be the default time to check for an update, no?",
+                                        textIsLive: true, message: "Timed out.", audioBytes: 72_000)
+        let liveCancelled = RecordingCard(createdAt: ago(8 * min), status: .notSent, duration: 11,
+                                          text: "Also the slides design generally I think it's better. It's just a little bit too light, feels too much like a template. Can we push the contrast on the headings?",
+                                          textIsLive: true, message: "Processing cancelled. The recording was kept.", audioBytes: 69_000)
+        let strip = [working, liveTimeout, sam, liveCancelled, timeout, prompt, noKey, tooShort]
 
         // 1. The real drawer, Recordings tab open, at a MacBook's width.
         let ctrl = PanelController(watcher: ClipboardWatcher())
@@ -246,11 +251,15 @@ enum DevPreview {
             ("Done · playing (after Play)", prompt, false),
             ("Failed · audio kept → Retry", timeout, false),
             ("Failed · key missing → Add Key", noKey, false),
-            ("Failed · no audio → Copy Draft", silent, false),
             ("Not sent · too short", tooShort, false),
+            ("Failed · no audio, no words", silent, false),
+            ("Final failed · live kept (⏎ pastes)", liveTimeout, false),
+            ("Final failed · live kept · selected", liveTimeout, true),
+            ("Not sent · live kept", liveCancelled, false),
+            ("Not sent · live kept · hovered", liveCancelled, true),
         ]
         let gallery = VStack(alignment: .leading, spacing: 26) {
-            ForEach(0..<2) { row in
+            ForEach(0..<3) { row in
                 HStack(alignment: .top, spacing: 22) {
                     ForEach(0..<4) { col in
                         let s = states[row * 4 + col]
@@ -264,9 +273,9 @@ enum DevPreview {
             }
         }
         .padding(32)
-        .frame(width: 1162, height: 640)
+        .frame(width: 1162, height: 940)
         .background(Color(white: 0.13))
-        snapshot(gallery, size: NSSize(width: 1162, height: 640), to: path.replacingOccurrences(of: ".png", with: "-states.png"))
+        snapshot(gallery, size: NSSize(width: 1162, height: 940), to: path.replacingOccurrences(of: ".png", with: "-states.png"))
     }
 
     /// Lays the view out in a dark window that's never shown and writes it to a PNG
