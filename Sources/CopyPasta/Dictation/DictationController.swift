@@ -336,6 +336,10 @@ final class DictationController {
             liveCaptureContinuous = false
         }
         let realtimeSession = detachActiveRealtimeSession()
+        // Saved now, so the card shows it while the final transcript is on its way.
+        if let realtimeSession {
+            try? recordingStore.saveLivePartialTranscript(realtimeSession.currentTranscript, sessionID: sessionID)
+        }
         let pasteTarget = currentPasteTarget()
         do {
             try finishCurrentChunk(sessionID: sessionID)
@@ -402,6 +406,10 @@ final class DictationController {
         // Allow AAC priming and one capture buffer of scheduling skew. Larger gaps
         // include a slow sidecar startup or missed PCM, even if the engine recovered.
         if audioCapture.recordedDuration - liveAudioDuration > 0.15 {
+            if liveCaptureContinuous {
+                plog(String(format: "dictation: live audio %.2fs short of the saved %.2fs; final comes from the saved audio",
+                            audioCapture.recordedDuration - liveAudioDuration, audioCapture.recordedDuration))
+            }
             liveCaptureContinuous = false
         }
         try recordingStore.setCaptureContinuity(
@@ -526,6 +534,9 @@ final class DictationController {
             return
         }
 
+        if let realtimeSession {
+            try? recordingStore.saveLivePartialTranscript(realtimeSession.currentTranscript, sessionID: sessionID)
+        }
         cancelActiveRealtimeTranscription()
 
         if audioCapture.hasActiveRecording {
@@ -618,6 +629,7 @@ final class DictationController {
                 appState.setProgressMessage("Finishing live transcript...")
                 do {
                     let finishedTranscript = try await realtimeSession.finish()
+                    try? recordingStore.saveLivePartialTranscript(finishedTranscript, sessionID: sessionID)
                     let session = try recordingStore.load(sessionID)
                     if session.canUseLiveTranscript {
                         realtimeTranscript = finishedTranscript
@@ -638,13 +650,16 @@ final class DictationController {
                 }
             }
 
-            let result = try await recordingProcessor.process(
-                sessionID: sessionID,
-                apiKey: settings.openRouterAPIKey,
-                preferredTranscript: realtimeTranscript
-            ) { [weak self] progress in
-                guard self?.isCurrentOperation(operationID) == true else { return }
-                self?.showProcessingProgress(progress)
+            let preferredTranscript = realtimeTranscript
+            let result = try await withLiveFallbackDeadline(sessionID: sessionID) { [self] in
+                try await recordingProcessor.process(
+                    sessionID: sessionID,
+                    apiKey: settings.openRouterAPIKey,
+                    preferredTranscript: preferredTranscript
+                ) { [weak self] progress in
+                    guard self?.isCurrentOperation(operationID) == true else { return }
+                    self?.showProcessingProgress(progress)
+                }
             }
 
             try Task.checkCancellation()
@@ -674,6 +689,16 @@ final class DictationController {
                 message = "Processing cancelled. The recording was kept."
                 try? recordingStore.markReady(sessionID, message: message)
                 resetToIdle()
+            } else if let live = recordingStore.livePartialTranscript(sessionID: sessionID) {
+                // Final transcript failed: the live one stands in. The recording stays in
+                // Recordings, showing the live text, with Retry for the final.
+                try? recordingStore.markFailed(sessionID, message: error.localizedDescription)
+                completeOperation(
+                    transcript: live,
+                    captureWarning: "Used the live transcript. The final one failed: \(error.localizedDescription)",
+                    delivery: delivery
+                )
+                return
             } else {
                 message = error.localizedDescription
                 try? recordingStore.markFailed(sessionID, message: message)
@@ -689,6 +714,28 @@ final class DictationController {
             processingTask = nil
             processingSessionID = nil
             refreshPersistentMenus()
+        }
+    }
+
+    /// The final transcript normally lands 1–4 s after Stop (174 recordings, Nov 2026); one
+    /// hung for minutes. With a live transcript to fall back on, stop waiting well before then.
+    /// ponytail: 20 s plus a tenth of the length; tune if long recordings fall back too often.
+    private func withLiveFallbackDeadline(
+        sessionID: UUID,
+        _ final: @escaping @MainActor () async throws -> ProcessedRecording
+    ) async throws -> ProcessedRecording {
+        guard recordingStore.livePartialTranscript(sessionID: sessionID) != nil,
+              let session = try? recordingStore.load(sessionID) else { return try await final() }
+        let limit = 20 + recordingStore.summary(for: session).estimatedDuration / 10
+        return try await withThrowingTaskGroup(of: ProcessedRecording.self) { group in
+            group.addTask { try await final() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+                throw FinalTranscriptTimeout()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
         }
     }
 
@@ -1291,12 +1338,15 @@ extension DictationController {
             case .ready: status = .notSent
             default: status = .failed   // incl. recording/processing left over from a crash
             }
+            // final || live: the live transcript stands in until there's a final one.
+            let final = recordingStore.finalTranscript(sessionID: session.id)
+                ?? recordingStore.draftTranscript(sessionID: session.id)
+            let live = recordingStore.livePartialTranscript(sessionID: session.id)
             return RecordingCard(
                 id: session.id, createdAt: session.createdAt, status: status,
                 duration: status == .recording ? Date().timeIntervalSince(session.createdAt) : summary.estimatedDuration,
-                text: recordingStore.finalTranscript(sessionID: session.id)
-                    ?? recordingStore.draftTranscript(sessionID: session.id)
-                    ?? recordingStore.livePartialTranscript(sessionID: session.id),
+                text: final ?? live,
+                textIsLive: final == nil && live != nil,
                 message: status == .transcribing ? appState.processingStatusMessage
                     : session.lastError ?? (status == .notSent ? "Saved, not sent yet." : nil),
                 audioBytes: summary.sizeBytes,
@@ -1358,4 +1408,8 @@ extension DictationController {
     func revealRecording(_ card: RecordingCard) {
         card.archived ? revealHistoryTranscript(card.id) : revealPendingRecording(card.id)
     }
+}
+
+struct FinalTranscriptTimeout: LocalizedError {
+    var errorDescription: String? { "Timed out." }
 }

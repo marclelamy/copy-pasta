@@ -15,6 +15,8 @@ struct RecordingCard: Identifiable {
     var duration: TimeInterval
     /// The transcript; before it exists (recording, transcribing, failed), the live draft.
     var text: String?
+    /// `text` is what live transcription heard, not the final transcript.
+    var textIsLive = false
     /// What went wrong (the session's lastError), or what it's doing now.
     var message: String?
     /// Size of the saved audio. 0: nothing usable was recorded.
@@ -29,19 +31,21 @@ struct RecordingCard: Identifiable {
 
     var words: Int { text?.split(whereSeparator: \.isWhitespace).count ?? 0 }
     var needsAttention: Bool { status == .failed || status == .notSent }
+    /// No final transcript, but words to use instead (usually the live transcript): ⏎ pastes them.
+    var hasBackupText: Bool { needsAttention && words > 0 }
 
-    /// The way out of a failed or unsent recording: its button, and what ⏎ does.
+    /// The way to the final transcript of a failed or unsent recording: its button, and
+    /// what ⏎ does when there are no words to paste instead.
     var primary: (label: String, icon: String, action: RecordingAction)? {
         guard needsAttention else { return nil }
         if status == .notSent { return ("Send Anyway", "arrow.up", .send) }
         if keyMissing { return ("Add Key…", "key.fill", .addKey) }
         if audioBytes > 0 { return ("Retry", "arrow.clockwise", .retry) }
-        if words > 0 { return ("Copy Draft", "doc.on.doc", .copyDraft) }
         return nil
     }
 }
 
-enum RecordingAction { case copy, duplicate, play, retry, send, addKey, copyDraft, reveal, trash }
+enum RecordingAction { case copy, duplicate, play, retry, send, addKey, reveal, trash }
 
 /// The recording that's playing: where it's got to and how long it is, and a way to jump.
 /// Its own object, so only the playing card redraws as the time moves.
@@ -126,7 +130,8 @@ struct RecordingCardView: View {
     }
 
     private var title: String {
-        switch card.status {
+        if card.hasBackupText { return card.textIsLive ? "Live transcript" : "Draft transcript" }
+        return switch card.status {
         case .recording: "Recording"
         case .transcribing: "Transcribing…"
         case .transcribed: "Transcript"
@@ -146,7 +151,8 @@ struct RecordingCardView: View {
     }
 
     private var tint: Color {
-        switch card.status {
+        if card.hasBackupText { return Color(hex: "#D98A1F") }   // usable, not final: amber
+        return switch card.status {
         case .recording: Color(white: 0.24)
         case .transcribing, .transcribed: Color(hex: "#6E56CF")
         case .notSent: Color(hex: "#D98A1F")
@@ -155,7 +161,8 @@ struct RecordingCardView: View {
     }
 
     private var glyph: String {
-        switch card.status {
+        if card.hasBackupText { return "waveform.badge.exclamationmark" }
+        return switch card.status {
         case .recording: "mic.fill"
         case .transcribing, .transcribed: "waveform"
         case .notSent: "paperplane.fill"
@@ -171,7 +178,47 @@ struct RecordingCardView: View {
         case .recording: recordingContent
         case .transcribing: transcribingContent
         case .transcribed: transcriptContent
-        case .notSent, .failed: problemContent
+        case .notSent, .failed:
+            if card.hasBackupText { backupContent } else { problemContent }
+        }
+    }
+
+    /// Failed or unsent, but with words (the live transcript): those, ready to paste, under
+    /// what happened to the final transcript; Retry or Send Anyway still go for the final.
+    private var backupContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: card.status == .notSent ? "circle.dashed" : "xmark.circle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(card.status == .notSent ? .white.opacity(0.45) : Color(hex: "#FF6B6B"))
+                (Text(card.status == .notSent ? "Final not sent" : "Final failed").fontWeight(.semibold)
+                    + Text(card.message.map { " · \($0)" } ?? "").foregroundColor(.white.opacity(0.5)))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .help(card.message ?? "")
+            .padding(EdgeInsets(top: 9, leading: 12, bottom: 7, trailing: 12))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.05))
+            ScrollingText(text: card.text ?? "", color: Self.ink, topInset: 8)
+        }
+        .overlay(alignment: .bottom) {
+            if selected || hovering || playback != nil {
+                HStack(spacing: 6) {
+                    CardButton(label: "Copy", icon: "doc.on.doc", prominent: true) { perform(.copy) }
+                    if let primary = card.primary {
+                        CardButton(icon: primary.icon, help: "\(primary.label): the final transcript") { perform(primary.action) }
+                    }
+                    if card.audioBytes > 0 { playButton(labeled: false) }
+                    CardButton(icon: "trash", help: "Move to Trash") { perform(.trash) }
+                }
+                .padding(EdgeInsets(top: 30, leading: 10, bottom: 10, trailing: 10))
+                .background(fade)
+            } else {
+                footer { Text("\(card.words) words") }
+            }
         }
     }
 
@@ -255,12 +302,8 @@ struct RecordingCardView: View {
             ? Check(state: .ok, label: "Audio saved", detail: "\(Self.clock(card.duration)) · \(Self.size(card.audioBytes))")
             : Check(state: .missing, label: "No audio", detail: card.inputDevice ?? "0 KB"))
         if card.keyMissing { list.append(Check(state: .missing, label: "OpenRouter key", detail: "missing")) }
-        if card.words > 0 {
-            list.append(Check(state: .partial, label: "Live draft", detail: "\(card.words) words"))
-        } else {
-            list.append(Check(state: card.status == .notSent ? .waiting : .missing, label: "Transcript",
-                              detail: card.status == .notSent ? "not sent" : "not received"))
-        }
+        list.append(Check(state: card.status == .notSent ? .waiting : .missing, label: "Transcript",
+                          detail: card.status == .notSent ? "not sent" : "not received"))
         if let source = card.screenSource { list.append(Check(state: .ok, label: "Screen context", detail: source)) }
         return list
     }
@@ -329,7 +372,7 @@ struct LiveRecordingCard: View {
 // MARK: - Pieces
 
 private struct Check {
-    enum State { case ok, missing, partial, waiting }
+    enum State { case ok, missing, waiting }
     let state: State
     let label: String
     let detail: String
@@ -361,7 +404,6 @@ private struct CheckRow: View {
         switch check.state {
         case .ok: "checkmark.circle.fill"
         case .missing: "xmark.circle.fill"
-        case .partial: "circle.lefthalf.filled"
         case .waiting: "circle.dashed"
         }
     }
@@ -370,7 +412,6 @@ private struct CheckRow: View {
         switch check.state {
         case .ok: Color(hex: "#46C46F")
         case .missing: Color(hex: "#FF6B6B")
-        case .partial: Color(hex: "#F5B544")
         case .waiting: .white.opacity(0.4)
         }
     }
@@ -408,6 +449,7 @@ private struct ScrollingText: View {
     let text: String
     let color: Color
     var followsEnd = false
+    var topInset: CGFloat = 10
 
     var body: some View {
         OverflowScroll(following: followsEnd ? text : nil) {
@@ -417,7 +459,7 @@ private struct ScrollingText: View {
                 .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(EdgeInsets(top: 10, leading: 12, bottom: 36, trailing: 12))   // clear of the footer
+                .padding(EdgeInsets(top: topInset, leading: 12, bottom: 36, trailing: 12))   // clear of the footer
         }
     }
 }

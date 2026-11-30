@@ -550,7 +550,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// ⏎ pastes a transcript, or does a failed card's main thing (Retry, Add Key…);
+    /// ⏎ pastes a transcript (or a failed card's live one), or does a failed card's main thing (Retry, Add Key…);
     /// ⌘C copy, ⌘D or ⌘E duplicate, ⌘R retry, ⌘⌫ trash.
     /// Every key it takes is handled here, card or no card: none may fall through to the
     /// Clipboard's handling, whose selection indexes a different list.
@@ -566,7 +566,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard let card = state.selectedRecording else { NSSound.beep(); return true }
         switch event.keyCode {
         case 36:
-            if card.status == .transcribed { deliverText(card.text, andPaste: true) }
+            if card.status == .transcribed || card.hasBackupText { deliverText(card.text, andPaste: true) }
             else if let primary = card.primary { perform(primary.action, on: card) }
             else { NSSound.beep() }
         case 49: card.audioBytes > 0 ? perform(.play, on: card) : NSSound.beep()
@@ -583,7 +583,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         MainActor.assumeIsolated {
             guard let app = NSApp.delegate as? AppDelegate else { return }
             switch action {
-            case .copy, .copyDraft:
+            case .copy:
                 deliverText(card.text, andPaste: false)
             case .duplicate:
                 // A copy you can edit, in Clipboard; the recording stays as it was.

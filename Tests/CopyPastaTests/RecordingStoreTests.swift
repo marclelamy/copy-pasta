@@ -109,7 +109,7 @@ final class RecordingStoreTests: XCTestCase {
 
             XCTAssertNil(store.draftTranscript(sessionID: session.id), change)
             XCTAssertNil(store.finalTranscript(sessionID: session.id), change)
-            XCTAssertNil(store.livePartialTranscript(sessionID: session.id), change)
+            XCTAssertEqual(store.livePartialTranscript(sessionID: session.id), "Old live fragment", change)   // the backup stays
             XCTAssertNil(store.cachedTranscript(sessionID: session.id, chunkID: chunk.id, cleaned: false), change)
             XCTAssertNil(store.cachedTranscript(sessionID: session.id, chunkID: chunk.id, cleaned: true), change)
             XCTAssertFalse(store.chunkHadNoSpeech(sessionID: session.id, chunkID: chunk.id), change)

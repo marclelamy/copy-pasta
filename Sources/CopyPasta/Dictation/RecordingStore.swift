@@ -543,7 +543,10 @@ final class RecordingStore {
         )
     }
 
+    /// What OpenAI Realtime heard while recording: the backup when the final transcript
+    /// fails or isn't sent. Kept through retries; empty text never replaces it.
     func saveLivePartialTranscript(_ text: String, sessionID: UUID) throws {
+        guard normalized(text) != nil else { return }
         try text.write(
             to: directory(for: sessionID).appendingPathComponent("live-partial-transcript.txt"),
             atomically: true, encoding: .utf8
@@ -581,7 +584,6 @@ final class RecordingStore {
         for file in files {
             let name = file.lastPathComponent
             if name == "draft-transcript.txt" || name == "final-transcript.txt" ||
-                name == "live-partial-transcript.txt" ||
                 (name.hasPrefix("raw-") && name.hasSuffix(".txt")) ||
                 (name.hasPrefix("cleaned-") && name.hasSuffix(".txt")) ||
                 (name.hasPrefix("no-speech-") && name.hasSuffix(".marker"))

@@ -325,7 +325,7 @@ struct DrawerView: View {
 
     @ViewBuilder
     private func recordingMenu(for card: RecordingCard) -> some View {
-        if card.status == .transcribed {
+        if card.status == .transcribed || card.hasBackupText {
             Button("Copy") { ctrl.perform(.copy, on: card) }
             Button("Duplicate") { ctrl.perform(.duplicate, on: card) }
         }
@@ -333,9 +333,6 @@ struct DrawerView: View {
             Button(state.playingID == card.id ? "Stop" : "Play Recording") { ctrl.perform(.play, on: card) }
         }
         if let primary = card.primary { Button(primary.label) { ctrl.perform(primary.action, on: card) } }
-        if card.needsAttention, card.words > 0, card.primary?.action != .copyDraft {
-            Button("Copy Draft") { ctrl.perform(.copyDraft, on: card) }
-        }
         Divider()
         Button("Show in Finder") { ctrl.perform(.reveal, on: card) }
         Button("Move to Trash", role: .destructive) { ctrl.perform(.trash, on: card) }
