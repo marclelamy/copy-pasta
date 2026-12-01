@@ -160,36 +160,16 @@ struct DictationIslandView: View {
 
     // MARK: Transcript
 
+    /// The last lines (a click opens the whole transcript). Scrolls while you talk.
     private var transcriptArea: some View {
-        Group {
-            if expanded {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        Text(state.transcript).id("end")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 220)
-                    .onChange(of: state.transcript) { proxy.scrollTo("end", anchor: .bottom) }
-                    .onAppear { proxy.scrollTo("end", anchor: .bottom) }
-                }
-            } else {
-                // The last lines, fading out at the top as older words move up. (Full height,
-                // then clipped from the top: a height-limited Text would cut the newest words.)
-                Text(state.transcript)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, maxHeight: 58, alignment: .bottomLeading)
-                    .clipped()
-                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.38)],
-                                         startPoint: .top, endPoint: .bottom))
-            }
-        }
-        .font(.system(size: 13.5))
-        .lineSpacing(2)
-        .foregroundStyle(.white.opacity(0.92))
-        .padding(.bottom, 12)
-        .contentShape(Rectangle())
-        .onTapGesture { expanded.toggle() }
-        .help(expanded ? "Click to show the last lines" : "Click to show the whole transcript")
+        LiveTranscript(text: state.transcript, maxHeight: expanded ? 220 : 58)
+            .font(.system(size: 13.5))
+            .lineSpacing(2)
+            .foregroundStyle(.white.opacity(0.92))
+            .padding(.bottom, 12)
+            .contentShape(Rectangle())
+            .onTapGesture { expanded.toggle() }
+            .help(expanded ? "Click to show the last lines" : "Click to show the whole transcript")
     }
 
     // MARK: Failure
@@ -218,6 +198,57 @@ struct DictationIslandView: View {
 }
 
 // MARK: - Pieces
+
+/// The live words, scrollable while they come in: pinned to the newest until you scroll
+/// back to reread, following again once you're back at the bottom. The edges fade where
+/// there's more to scroll to.
+private struct LiveTranscript: View {
+    let text: String
+    let maxHeight: CGFloat
+    @State private var geometry = Geometry()
+    @State private var following = true
+
+    /// The words' frame in the visible area (minY < 0: scrolled past the top), and that
+    /// area's height. Read together, so a resize never looks like a scroll.
+    private struct Geometry: Equatable {
+        var words = CGRect.zero
+        var visible: CGFloat = 0
+        var hiddenAbove: Bool { words.minY < -1 }
+        var hiddenBelow: Bool { words.maxY > visible + 2 }
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                Text(text).id("end")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: Geometry.self) {
+                        Geometry(words: $0.frame(in: .named("transcript")), visible: $0.bounds(of: .named("transcript"))?.height ?? 0)
+                    } action: { new in
+                        if new.words.height == geometry.words.height && new.visible == geometry.visible {
+                            following = !new.hiddenBelow   // only moved: you scrolled
+                        } else if following {
+                            proxy.scrollTo("end", anchor: .bottom)   // new words, or opened/closed
+                        }
+                        geometry = new
+                    }
+            }
+            .coordinateSpace(.named("transcript"))
+            .frame(maxHeight: maxHeight)
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: geometry.hiddenAbove ? 22 : 0)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: geometry.hiddenBelow ? 16 : 0)
+                }
+                .animation(.easeOut(duration: 0.2), value: geometry.hiddenAbove)
+                .animation(.easeOut(duration: 0.2), value: geometry.hiddenBelow)
+            }
+        }
+    }
+}
 
 /// Flat top flush with the screen's edge, concave "ears" where it meets it, rounded bottom.
 struct IslandShape: Shape {
