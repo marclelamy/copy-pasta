@@ -146,6 +146,7 @@ enum DevPreview {
         if let wallpaper { shot = wallpaper }
         let states: [(String, DictationIslandState)] = [
             ("Just started", .init(phase: .recording, elapsed: 1, levels: levels, targetIcon: messages)),
+            ("First words", .init(phase: .recording, elapsed: 3, levels: levels, transcript: "Hey Sam, quick one", targetIcon: messages)),
             ("Words coming in", .init(phase: .recording, elapsed: 7, levels: levels, transcript: words, targetIcon: messages)),
             ("Screen attached as context", .init(phase: .recording, elapsed: 9, levels: levels, transcript: words,
                                                  note: "Context attached · Safari", screenshot: shot, screenshotSource: "Safari", targetIcon: messages)),
@@ -159,11 +160,11 @@ enum DevPreview {
                     // Odd rows: a MacBook (camera notch); even rows: an external display.
                     Color.black.opacity(0.35).frame(height: i.isMultiple(of: 2) ? 32 : 25).frame(maxWidth: .infinity)
                     if i.isMultiple(of: 2) {
-                        DictationIslandView(state: states[i].1, expanded: .constant(false), notchHeight: 32)
+                        DictationIslandView(state: states[i].1, expanded: .constant(false), notchHeight: 32).fixedSize()
                         RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.02)).frame(width: 186, height: 32)
                             .overlay(Circle().fill(Color(white: 0.12)).frame(width: 7, height: 7))
                     } else {
-                        DictationIslandView(state: states[i].1, expanded: .constant(false)).padding(.top, 33)
+                        DictationIslandView(state: states[i].1, expanded: .constant(false)).fixedSize().padding(.top, 33)
                     }
                     Text(states[i].0).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.85))
                         .shadow(color: .black.opacity(0.5), radius: 3)
@@ -176,12 +177,9 @@ enum DevPreview {
         .padding(24)
         .background(Color(white: 0.08))
         .environment(\.colorScheme, .dark)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2
-        guard let cg = renderer.cgImage,
-              let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: path))
-        print("wrote \(path)")
+        // In a hidden window: ImageRenderer leaves the transcript (a scroll view) blank.
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        snapshot(view, size: NSHostingView(rootView: view).fittingSize, to: path)
     }
 
     /// The Recordings tab (RecordingCards.swift, not in the drawer yet): the panel as it would
