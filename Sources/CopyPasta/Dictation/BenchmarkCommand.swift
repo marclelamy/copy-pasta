@@ -235,12 +235,12 @@ private struct DictationBenchmarkRunner {
 
             print("[\(clipIndex + 1)/\(audioFiles.count)] \(clipName)")
 
-            let draftOutcome: Result<DictationDraft, Error>? = if needsWhisper {
-                await Result {
-                    try await engine.makeWhisperDraft(apiKey: apiKey, audio: audio)
-                }
-            } else {
-                nil
+            // do/catch, not `await Result { … }`: the async Result initializer needs Swift 6.4,
+            // and the release build runs Xcode 26.6 (Swift 6.3).
+            var draftOutcome: Result<DictationDraft, Error>?
+            if needsWhisper {
+                do { draftOutcome = .success(try await engine.makeWhisperDraft(apiKey: apiKey, audio: audio)) }
+                catch { draftOutcome = .failure(error) }
             }
 
             for strategy in options.strategies {
