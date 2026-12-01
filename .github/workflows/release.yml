@@ -15,6 +15,7 @@
 #   NOTARY_API_ISSUER_ID        the Issuer ID shown above the keys list
 #   SPARKLE_PRIVATE_KEY         the Sparkle EdDSA private key (`generate_keys -x` file contents)
 #   HOMEBREW_TAP_TOKEN          fine-grained token, Contents read/write on slooowshutter/homebrew-tap
+#                               (optional: without it, the cask step is skipped)
 name: Release
 
 on:
@@ -129,6 +130,7 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           SHA256: ${{ steps.release.outputs.sha256 }}
         run: |
+          [ -n "$TAP_TOKEN" ] || { echo "::notice::No HOMEBREW_TAP_TOKEN secret: the Homebrew cask isn't updated"; exit 0; }
           TAP="$RUNNER_TEMP/homebrew-tap"
           git clone --depth 1 "https://x-access-token:$TAP_TOKEN@github.com/slooowshutter/homebrew-tap.git" "$TAP"
           mkdir -p "$TAP/Casks"
