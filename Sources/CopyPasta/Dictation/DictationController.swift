@@ -163,8 +163,20 @@ final class DictationController {
             resetToIdle()
             return
         }
+        if appState.phase == .recording {
+            stopWithoutSending()
+            return
+        }
 
         toggleRecording()
+    }
+
+    /// The Island's red button: stops everything, nothing transcribed or pasted. The audio
+    /// stays in Recordings, to send later. (The shortcut finishes and pastes.)
+    func stopWithoutSending() {
+        guard activeRecordingID != nil else { return }
+        preserveActiveRecording(message: "Stopped without sending. Send it, or trash it.", failed: false)
+        resetToIdle()
     }
 
     private func configureMenuBar() {
@@ -527,7 +539,8 @@ final class DictationController {
         realtimeSession = nil
     }
 
-    private func preserveActiveRecording(message: String) {
+    /// `failed: false`: kept as unsent (you stopped it), not as an error.
+    private func preserveActiveRecording(message: String, failed: Bool = true) {
         plog("dictation: preserving recording (\(activeRecordingID?.uuidString ?? "none active")): \(message)")
         guard let sessionID = activeRecordingID else {
             stopElapsedTimer()
@@ -556,7 +569,8 @@ final class DictationController {
                 cleanup: recordingConfiguration == nil ? settings.cleanupConfiguration : recordingConfiguration?.cleanup,
                 screenshotSourceURL: appState.attachedScreenshot?.fileURL
             )
-            try recordingStore.markFailed(sessionID, message: message)
+            try failed ? recordingStore.markFailed(sessionID, message: message)
+                : recordingStore.markReady(sessionID, message: message)
         } catch {
             plog("Could not update saved recording metadata: \(error.localizedDescription)")
         }
