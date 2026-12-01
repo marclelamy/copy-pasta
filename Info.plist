@@ -33,11 +33,11 @@
          latest GitHub release, which scripts/release.sh makes and the release workflow uploads. -->
     <key>SUFeedURL</key>
     <string>https://github.com/slooowshutter/copy-pasta/releases/latest/download/appcast.xml</string>
-    <!-- PLACEHOLDER until the one-time setup in README › Releasing: the public half of the
-         Sparkle key that signs updates (`generate_keys` prints it). While this placeholder is
-         here, builds don't update themselves and release.sh refuses to make a Developer ID release. -->
+    <!-- The public half of the Sparkle key that signs updates (README › Releasing). The private
+         half is in the maintainer's login keychain and the SPARKLE_PRIVATE_KEY Actions secret:
+         installed copies only accept updates signed with it, so never change this. -->
     <key>SUPublicEDKey</key>
-    <string>REPLACE_WITH_SPARKLE_PUBLIC_ED_KEY</string>
+    <string>oF7/8vpK42sgl4IpCIVRND37YyViNvgSabaxfXN7GFw=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
 </dict>
