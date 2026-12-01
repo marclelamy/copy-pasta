@@ -53,6 +53,36 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(try store.pendingSessions().count, 3)
     }
 
+    /// The Island's red button: nothing transcribed or pasted, the audio kept as unsent.
+    func testStopButtonKeepsRecordingWithoutSending() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixture = TestSettings()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            fixture.tearDown()
+        }
+        let settings = fixture.makeStore()
+        settings.openRouterAPIKey = "test-key"
+        settings.realtimeTranscriptionEnabled = false
+        let store = RecordingStore(rootDirectory: root)
+        let capture = AudioCaptureService(makeRecorder: { RecoveryTestRecorder(url: $0) })
+        let controller = DictationController(
+            settings: settings, recordingStore: store,
+            historyStore: TranscriptHistoryStore(rootDirectory: root),
+            audioCapture: capture, microphonePermission: {})
+        defer { controller.shutdown() }
+
+        await controller.startRecording()
+        XCTAssertEqual(controller.liveState.phase, .recording)
+        controller.stopWithoutSending()
+
+        XCTAssertEqual(controller.liveState.phase, .idle)
+        XCTAssertFalse(capture.hasActiveRecording)
+        let kept = try XCTUnwrap(store.pendingSessions().first)
+        XCTAssertEqual(kept.status, .ready)
+        XCTAssertEqual(kept.lastError, "Stopped without sending. Send it, or trash it.")
+    }
+
     /// A card's Retry runs in the panel: when it fails, the card says why. No Island error.
     func testRetryInPanelFailsInTheCardNotTheIsland() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
