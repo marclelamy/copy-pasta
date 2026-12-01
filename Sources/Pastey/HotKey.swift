@@ -27,7 +27,7 @@ final class HotKey {
     /// event handler isn't reinstalled and the static handler stays valid).
     @discardableResult
     func update(keyCode: UInt32, modifiers: UInt32) -> Bool {
-        if let ref { UnregisterEventHotKey(ref); self.ref = nil }
+        unregister()
         let id = EventHotKeyID(signature: OSType(0x50535459), id: 1) // "PSTY"
         // Exclusive: without it, registering a combo another app holds "succeeds" and
         // the shortcut just never fires. This way we fail loudly and can tell the user.
@@ -38,7 +38,11 @@ final class HotKey {
         return isRegistered
     }
 
-    deinit {
-        if let ref { UnregisterEventHotKey(ref) }
+    /// Off until the next update(). While Settings records a shortcut, the current one
+    /// would otherwise fire (and open the panel) instead of reaching the recorder.
+    func unregister() {
+        if let ref { UnregisterEventHotKey(ref); self.ref = nil }
     }
+
+    deinit { unregister() }
 }

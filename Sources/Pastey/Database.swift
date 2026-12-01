@@ -7,6 +7,14 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 struct ClipItem: Identifiable, Equatable {
     enum Kind: String {
         case text, link, image, file
+
+        /// Text that's a single http(s) URL is a link.
+        init(text: String) {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLink = !t.contains(where: \.isWhitespace)
+                && ["http", "https"].contains(URL(string: t)?.scheme)
+            self = isLink ? .link : .text
+        }
     }
 
     let id: Int64
@@ -24,8 +32,6 @@ struct ClipItem: Identifiable, Equatable {
     let charCount: Int
     let pixelW: Int
     let pixelH: Int
-
-    static func == (lhs: ClipItem, rhs: ClipItem) -> Bool { lhs.id == rhs.id }
 }
 
 struct Board: Identifiable, Equatable {
@@ -73,7 +79,9 @@ final class DB {
 
     private init() {
         sqlite3_open(DB.supportDir.appendingPathComponent("pastey.db").path, &db)
+        sqlite3_busy_timeout(db, 3000)   // wait out another writer (the import script) instead of dropping a copy
         exec("PRAGMA journal_mode=WAL")
+        exec("PRAGMA secure_delete=ON")  // deleted clips are zeroed on disk (see scrubWAL), not just unlinked
         exec("""
         CREATE TABLE IF NOT EXISTS items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,18 +112,31 @@ final class DB {
         """)
         // Migration from v0.1 schema; errors (column already exists) are ignored.
         exec("ALTER TABLE items ADD COLUMN board_id INTEGER")
+        // board_id sits after the blobs, so without an index every list, trim and board
+        // tab walks each row's thumbnail pages to read it. source_app_name rides along
+        // for search. image_path backs the orphan check run per deleted image.
+        exec("CREATE INDEX IF NOT EXISTS idx_items_board ON items(board_id, created_at, source_app_name)")
+        exec("CREATE INDEX IF NOT EXISTS idx_items_image ON items(image_path)")
         // Repair board items whose ":b<board>" hash suffix an earlier text edit dropped
         // (see updateText). OR IGNORE: if the repaired hash already exists, leave the row.
         exec("UPDATE OR IGNORE items SET content_hash = content_hash || ':b' || board_id WHERE board_id IS NOT NULL AND instr(content_hash, ':b') = 0")
+        // Rows still bare collided: the same board already has that item. Left alone, the
+        // bare hash would catch the next copy of that text and bump the pin, not history.
+        exec("DELETE FROM items WHERE board_id IS NOT NULL AND instr(content_hash, ':b') = 0")
+        saltFileHashes()
 
         // Search matches like the old in-memory filter did (localized, case-insensitive;
         // SQLite's LIKE only folds ASCII), but across all of history, not one page.
         sqlite3_create_function_v2(db, "pastey_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { ctx, _, argv in
-            guard let haystack = sqlite3_value_text(argv?[0]), let needle = sqlite3_value_text(argv?[1]) else {
+            let text = { (i: Int) -> String? in
+                guard let value = argv?[i], let bytes = sqlite3_value_text(value) else { return nil }
+                return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value))), as: UTF8.self)
+            }
+            guard let haystack = text(0), let needle = text(1) else {
                 sqlite3_result_int(ctx, 0)
                 return
             }
-            let found = String(cString: haystack).localizedCaseInsensitiveContains(String(cString: needle))
+            let found = haystack.localizedCaseInsensitiveContains(needle)
             sqlite3_result_int(ctx, found ? 1 : 0)
         }, nil, nil, nil)
     }
@@ -126,8 +147,10 @@ final class DB {
 
     // MARK: - Bind/read helpers
 
+    // Text goes in and out by byte count: as C strings, a copied text with a NUL in it
+    // would be cut there (while its hash and character count cover all of it).
     private func bind(_ stmt: OpaquePointer?, _ idx: Int32, _ value: String?) {
-        if let value { sqlite3_bind_text(stmt, idx, value, -1, SQLITE_TRANSIENT) }
+        if let value { sqlite3_bind_text(stmt, idx, value, Int32(value.utf8.count), SQLITE_TRANSIENT) }
         else { sqlite3_bind_null(stmt, idx) }
     }
 
@@ -138,7 +161,8 @@ final class DB {
     }
 
     private func columnText(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
-        sqlite3_column_text(stmt, idx).map { String(cString: $0) }
+        guard let bytes = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(stmt, idx))), as: UTF8.self)
     }
 
     private func columnData(_ stmt: OpaquePointer?, _ idx: Int32) -> Data? {
@@ -148,7 +172,8 @@ final class DB {
 
     // MARK: - Operations
 
-    /// Insert, or if the same content was copied before, bump it to the top.
+    /// Insert, or if the same content was copied before, bump it to the top with this
+    /// copy's formatting (the same text from Word, then from Terminal, pastes plain).
     func upsert(_ c: Capture, boardID: Int64? = nil, at date: Date = Date()) {
         let sql = """
         INSERT INTO items (created_at, kind, plain_text, rtf, html, image_path, thumb, file_paths,
@@ -156,6 +181,8 @@ final class DB {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(content_hash) DO UPDATE SET
             created_at = excluded.created_at,
+            rtf = excluded.rtf,
+            html = excluded.html,
             source_bundle_id = excluded.source_bundle_id,
             source_app_name = excluded.source_app_name
         """
@@ -169,7 +196,7 @@ final class DB {
         bind(stmt, 5, c.html)
         bind(stmt, 6, c.imagePath)
         bind(stmt, 7, c.thumb)
-        bind(stmt, 8, c.filePaths.isEmpty ? nil : c.filePaths.joined(separator: "\n"))
+        bind(stmt, 8, Self.encodePaths(c.filePaths))
         bind(stmt, 9, c.sourceBundleID)
         bind(stmt, 10, c.sourceAppName)
         bind(stmt, 11, c.contentHash)
@@ -180,35 +207,42 @@ final class DB {
         sqlite3_step(stmt)
     }
 
-    /// Replace an item's text (plain only — drops any rtf/html richness). Recomputes
-    /// the content hash so future dedup matches the new text, keeping a pinned item's
-    /// board suffix (without it, the next copy of that text would bump the pinned item
-    /// instead of landing in history). If the new hash would collide with another item
-    /// (content_hash is UNIQUE), keeps the old hash so the edit still saves.
-    func updateText(_ item: ClipItem, to text: String) {
-        let boardSuffix = String(item.contentHash.dropFirst(Self.baseHash(item.contentHash).count))
-        if !writeText(item.id, text: text, hash: sha256(Data(text.utf8)) + boardSuffix) {
-            writeText(item.id, text: text, hash: nil)
-        }
-    }
-
+    /// Replace an item's text (plain only — drops any rtf/html richness), re-deriving its
+    /// kind and content hash so dedup matches the new text. Keeps a pinned item's board
+    /// suffix (without it, the next copy of that text would bump the pinned item instead
+    /// of landing in history). content_hash is UNIQUE, so another item in the same list
+    /// with this exact text would block the new hash; it's a duplicate now, so it goes.
+    /// False if nothing was saved.
     @discardableResult
-    private func writeText(_ id: Int64, text: String, hash: String?) -> Bool {
-        let sql = hash == nil
-            ? "UPDATE items SET plain_text = ?, char_count = ?, rtf = NULL, html = NULL WHERE id = ?"
-            : "UPDATE items SET plain_text = ?, char_count = ?, rtf = NULL, html = NULL, content_hash = ? WHERE id = ?"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
-        defer { sqlite3_finalize(stmt) }
-        bind(stmt, 1, text)
-        sqlite3_bind_int64(stmt, 2, Int64(text.count))
-        if let hash {
-            bind(stmt, 3, hash)
-            sqlite3_bind_int64(stmt, 4, id)
-        } else {
-            sqlite3_bind_int64(stmt, 3, id)
+    func updateText(_ item: ClipItem, to text: String) -> Bool {
+        let hash = sha256(Data(text.utf8)) + item.contentHash.dropFirst(Self.baseHash(item.contentHash).count)
+        // One transaction: if the edit fails, the duplicate it would replace stays.
+        exec("BEGIN")
+        var dup: OpaquePointer?
+        let dupSQL = "DELETE FROM items WHERE content_hash = ? AND id != ? AND board_id IS (SELECT board_id FROM items WHERE id = ?)"
+        if sqlite3_prepare_v2(db, dupSQL, -1, &dup, nil) == SQLITE_OK {
+            bind(dup, 1, hash)
+            sqlite3_bind_int64(dup, 2, item.id)
+            sqlite3_bind_int64(dup, 3, item.id)
+            sqlite3_step(dup)
         }
-        return sqlite3_step(stmt) == SQLITE_DONE
+        sqlite3_finalize(dup)
+
+        let sql = "UPDATE items SET plain_text = ?, char_count = ?, kind = ?, rtf = NULL, html = NULL, content_hash = ? WHERE id = ?"
+        var stmt: OpaquePointer?
+        var saved = false
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bind(stmt, 1, text)
+            sqlite3_bind_int64(stmt, 2, Int64(text.count))
+            bind(stmt, 3, ClipItem.Kind(text: text).rawValue)
+            bind(stmt, 4, hash)
+            sqlite3_bind_int64(stmt, 5, item.id)
+            saved = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1
+        }
+        sqlite3_finalize(stmt)
+        exec(saved ? "COMMIT" : "ROLLBACK")
+        if saved { scrubWAL() }   // the old text
+        return saved
     }
 
     /// boardID nil = the rolling clipboard history; otherwise items pinned to that board.
@@ -241,20 +275,26 @@ final class DB {
         sqlite3_bind_int64(stmt, idx + 1, Int64(offset))
         var items: [ClipItem] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let kind = ClipItem.Kind(rawValue: columnText(stmt, 2) ?? "text") ?? .text
+            let text = columnText(stmt, 3)
+            var charCount = Int(sqlite3_column_int64(stmt, 12))
+            // The Paste importer leaves this at 0: Python can't count characters the way
+            // Swift does (é, 👍🏽 are one each). Its texts are ≤ 500 chars, so count here.
+            if charCount == 0, kind == .text || kind == .link { charCount = text?.count ?? 0 }
             items.append(ClipItem(
                 id: sqlite3_column_int64(stmt, 0),
                 createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),
-                kind: ClipItem.Kind(rawValue: columnText(stmt, 2) ?? "text") ?? .text,
-                plainText: columnText(stmt, 3),
+                kind: kind,
+                plainText: text,
                 rtf: columnData(stmt, 4),
                 html: columnData(stmt, 5),
                 imagePath: columnText(stmt, 6),
                 thumb: columnData(stmt, 7),
-                filePaths: columnText(stmt, 8).map { $0.components(separatedBy: "\n") } ?? [],
+                filePaths: columnText(stmt, 8).map(Self.decodePaths) ?? [],
                 sourceBundleID: columnText(stmt, 9),
                 sourceAppName: columnText(stmt, 10),
                 contentHash: columnText(stmt, 11) ?? "",
-                charCount: Int(sqlite3_column_int64(stmt, 12)),
+                charCount: charCount,
                 pixelW: Int(sqlite3_column_int64(stmt, 13)),
                 pixelH: Int(sqlite3_column_int64(stmt, 14))
             ))
@@ -262,24 +302,44 @@ final class DB {
         return items
     }
 
-    func delete(_ item: ClipItem) {
+    func itemCount(boardID: Int64) -> Int {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "DELETE FROM items WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else { return }
-        sqlite3_bind_int64(stmt, 1, item.id)
-        sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-        // The same image file can back both a history row and pinned copies.
-        if let path = item.imagePath { removeImageIfOrphan(path) }
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM items WHERE board_id = ?", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, boardID)
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
     }
 
-    /// Clears the rolling history; pinned board items survive.
+    func delete(_ items: [ClipItem]) {
+        guard !items.isEmpty else { return }
+        exec("DELETE FROM items WHERE id IN (\(items.map { String($0.id) }.joined(separator: ",")))")
+        scrubWAL()
+        // The same image file can back both a history row and pinned copies.
+        items.compactMap(\.imagePath).forEach(removeImageIfOrphan)
+    }
+
+    /// secure_delete zeroes the freed pages, but in WAL mode the deleted rows' earlier
+    /// frames stay readable in pastey.db-wal until a checkpoint. Run one after any delete.
+    private func scrubWAL() {
+        exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    /// Clears the rolling history; pinned board items survive. Leaves nothing readable
+    /// behind: the dev snapshots go too (they're pictures of history).
     func clearAll() {
         exec("DELETE FROM items WHERE board_id IS NULL")
+        scrubWAL()
         pruneOrphanImages()
+        for name in ["pastey-panel.png", "pastey-settings.png"] {
+            try? FileManager.default.removeItem(at: DB.supportDir.appendingPathComponent(name))
+        }
     }
 
+    /// Rolling history never grows past this, whatever Keep History says; boards are exempt.
+    static let historyCap = 10_000
+
     /// Keep at most `max` history items; boards are exempt.
-    func trim(max: Int = 10000) {
+    func trim(max: Int = DB.historyCap) {
         let sql = "SELECT id, image_path FROM items WHERE board_id IS NULL ORDER BY created_at DESC LIMIT -1 OFFSET ?"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -293,6 +353,7 @@ final class DB {
         sqlite3_finalize(stmt)
         guard !ids.isEmpty else { return }
         exec("DELETE FROM items WHERE id IN (\(ids.map(String.init).joined(separator: ",")))")
+        scrubWAL()
         paths.forEach(removeImageIfOrphan)
     }
 
@@ -314,6 +375,7 @@ final class DB {
         sqlite3_finalize(stmt)
         guard !ids.isEmpty else { return }
         exec("DELETE FROM items WHERE id IN (\(ids.map(String.init).joined(separator: ",")))")
+        scrubWAL()
         paths.forEach(removeImageIfOrphan)
     }
 
@@ -330,15 +392,46 @@ final class DB {
     private func pruneOrphanImages() {
         var referenced = Set<String>()
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT DISTINCT image_path FROM items WHERE image_path IS NOT NULL", -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let path = columnText(stmt, 0) { referenced.insert(path) }
-            }
+        guard sqlite3_prepare_v2(db, "SELECT DISTINCT image_path FROM items WHERE image_path IS NOT NULL", -1, &stmt, nil) == SQLITE_OK else { return }
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            if let path = columnText(stmt, 0) { referenced.insert(path) }
+            rc = sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
+        guard rc == SQLITE_DONE else { return }   // a partial list would delete images still in use
         let files = (try? FileManager.default.contentsOfDirectory(atPath: DB.imagesDir.path)) ?? []
         for file in files where !referenced.contains(file) {
             try? FileManager.default.removeItem(at: DB.imagesDir.appendingPathComponent(file))
+        }
+    }
+
+    /// File items used to hash their bare paths; the watcher now salts them with "file:"
+    /// (see fileCapture). Re-hash old rows so a re-copy bumps them instead of adding a
+    /// second card. Already-salted rows don't match the bare hash, so this is a no-op then.
+    private func saltFileHashes() {
+        var rows: [(id: Int64, paths: String, hash: String)] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT id, file_paths, content_hash FROM items WHERE kind = 'file'", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let paths = columnText(stmt, 1), let hash = columnText(stmt, 2) {
+                    rows.append((sqlite3_column_int64(stmt, 0), paths, hash))
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        for row in rows {
+            let joined = Self.decodePaths(row.paths).joined(separator: "\n")   // what fileCapture hashes
+            guard Self.baseHash(row.hash) == sha256(Data(joined.utf8)) else { continue }
+            let salted = sha256(Data(("file:" + joined).utf8)) + row.hash.dropFirst(Self.baseHash(row.hash).count)
+            var up: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE items SET content_hash = ? WHERE id = ?", -1, &up, nil) == SQLITE_OK {
+                bind(up, 1, salted)
+                sqlite3_bind_int64(up, 2, row.id)
+                // Fails only if a salted twin is already in this list: then this row is the duplicate.
+                if sqlite3_step(up) == SQLITE_CONSTRAINT { exec("DELETE FROM items WHERE id = \(row.id)") }
+            }
+            sqlite3_finalize(up)
         }
     }
 
@@ -389,16 +482,15 @@ final class DB {
         return result
     }
 
-    @discardableResult
-    func createBoard(name: String, colorHex: String) -> Board {
+    /// Nil if the insert failed (last_insert_rowid would then be some earlier row's id).
+    func createBoard(name: String, colorHex: String) -> Board? {
         var stmt: OpaquePointer?
         let sql = "INSERT INTO boards (name, color, sort_order) VALUES (?, ?, (SELECT IFNULL(MAX(sort_order), 0) + 1 FROM boards))"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bind(stmt, 1, name)
-            bind(stmt, 2, colorHex)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, name)
+        bind(stmt, 2, colorHex)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return nil }
         return Board(id: sqlite3_last_insert_rowid(db), name: name, colorHex: colorHex)
     }
 
@@ -421,8 +513,11 @@ final class DB {
     }
 
     func deleteBoard(_ id: Int64) {
-        exec("DELETE FROM items WHERE board_id = \(id)")
-        exec("DELETE FROM boards WHERE id = \(id)")
+        // Together or not at all: items whose board is gone would never show or be trimmed.
+        exec("BEGIN")
+        let ok = sqlite3_exec(db, "DELETE FROM items WHERE board_id = \(id); DELETE FROM boards WHERE id = \(id)", nil, nil, nil) == SQLITE_OK
+        exec(ok ? "COMMIT" : "ROLLBACK")
+        scrubWAL()
         pruneOrphanImages()
     }
 
@@ -457,6 +552,20 @@ final class DB {
         )
     }
 
+    /// A JSON array: a file name can contain a line break, so joining on "\n" isn't safe.
+    private static func encodePaths(_ paths: [String]) -> String? {
+        guard !paths.isEmpty, let json = try? JSONSerialization.data(withJSONObject: paths) else { return nil }
+        return String(data: json, encoding: .utf8)
+    }
+
+    /// Rows from before encodePaths are newline-joined. Paths start with "/", never "[".
+    private static func decodePaths(_ stored: String) -> [String] {
+        if stored.hasPrefix("["), let paths = try? JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String] {
+            return paths
+        }
+        return stored.components(separatedBy: "\n")
+    }
+
     /// Board copies carry a ":b<boardID>" hash suffix so the same content can sit in
     /// history and in each board without tripping content_hash's UNIQUE constraint.
     private static func baseHash(_ hash: String) -> String {
@@ -465,26 +574,47 @@ final class DB {
 
     // MARK: - Pasteboard write-back
 
-    func copyToPasteboard(_ item: ClipItem) {
+    /// False if there was nothing to put there (the image file is gone).
+    @discardableResult
+    func copyToPasteboard(_ item: ClipItem) -> Bool {
         let pb = NSPasteboard.general
-        pb.clearContents()
         switch item.kind {
         case .text, .link:
+            pb.clearContents()
             if let s = item.plainText { pb.setString(s, forType: .string) }
             if let rtf = item.rtf { pb.setData(rtf, forType: .rtf) }
             if let html = item.html { pb.setData(html, forType: .html) }
         case .image:
-            if let path = item.imagePath,
-               let data = try? Data(contentsOf: DB.imagesDir.appendingPathComponent(path)) {
-                pb.setData(data, forType: .png)
-                if let tiff = NSImage(data: data)?.tiffRepresentation {
-                    pb.setData(tiff, forType: .tiff)
-                }
+            // Read first: if the file is gone, leave the clipboard as it was.
+            guard let path = item.imagePath,
+                  let png = try? Data(contentsOf: DB.imagesDir.appendingPathComponent(path)) else {
+                NSSound.beep()
+                return false
             }
+            pb.clearContents()
+            let pbItem = NSPasteboardItem()
+            pbItem.setData(png, forType: .png)
+            TIFFProvider.current = TIFFProvider(png: png)
+            pbItem.setDataProvider(TIFFProvider.current!, forTypes: [.tiff])
+            pb.writeObjects([pbItem])
         case .file:
+            pb.clearContents()
             let urls = item.filePaths.map { NSURL(fileURLWithPath: $0) }
             if !urls.isEmpty { pb.writeObjects(urls) }
         }
+        return true
+    }
+}
+
+/// The TIFF flavor of a pasted image, built only if an app asks for it: a 5K screenshot
+/// is ~60 MB of TIFF, too slow to make up front for apps that read the PNG anyway.
+private final class TIFFProvider: NSObject, NSPasteboardItemDataProvider {
+    static var current: TIFFProvider?   // keeps the latest provider alive while it's on the clipboard
+    private let png: Data
+    init(png: Data) { self.png = png }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation { item.setData(tiff, forType: type) }
     }
 }
 
@@ -497,6 +627,12 @@ func plog(_ msg: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date()))  \(msg)\n"
     guard let data = line.data(using: .utf8) else { return }
     let url = DB.supportDir.appendingPathComponent("pastey.log")
+    // Keep it small: past 1 MB, the current log becomes pastey.log.1 (replacing the last).
+    if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+        let old = DB.supportDir.appendingPathComponent("pastey.log.1")
+        try? FileManager.default.removeItem(at: old)
+        try? FileManager.default.moveItem(at: url, to: old)
+    }
     if let handle = try? FileHandle(forWritingTo: url) {
         handle.seekToEndOfFile()
         handle.write(data)

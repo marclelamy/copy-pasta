@@ -41,7 +41,6 @@ struct DrawerView: View {
     unowned let ctrl: PanelController
     @ObservedObject private var settings = AppSettings.shared
 
-    @FocusState private var editorFocused: Bool
     @State private var scrolledID: Int64?
 
     // Panel background: Liquid Glass when the setting is on and the OS + SDK support it,
@@ -83,6 +82,7 @@ struct DrawerView: View {
             .padding(.top, 12)
 
             if state.editingItem != nil { editorOverlay }
+            if let confirmation = state.confirmation { confirmationOverlay(confirmation) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(
@@ -91,13 +91,57 @@ struct DrawerView: View {
         )
         .ignoresSafeArea()
         .animation(.easeOut(duration: 0.15), value: state.editingItem)
+        .animation(.easeOut(duration: 0.15), value: state.confirmation?.id)
+    }
+
+    /// A dialog inside the panel: dims and blocks the cards behind it. (A real sheet or
+    /// alert is its own window, which would take key and close the panel.)
+    private func modal<Content: View>(width: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
+        ZStack {
+            Color.black.opacity(0.55)
+            content()
+                .frame(width: width)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.13)))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.12)))
+                .shadow(radius: 30)
+        }
+    }
+
+    // MARK: - Delete confirmation
+
+    private func confirmationOverlay(_ confirmation: Confirmation) -> some View {
+        modal(width: 380) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if let dot = confirmation.dot { Circle().fill(dot).frame(width: 10, height: 10) }
+                    Text(confirmation.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                }
+                Text(confirmation.message)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { ctrl.cancelConfirmation() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Delete") { ctrl.confirm() }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                }
+                .controlSize(.large)
+                .padding(.top, 12)
+            }
+            .padding(20)
+        }
     }
 
     // MARK: - Inline text editor (⌘E)
 
     private var editorOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.55)   // blocks the cards behind; Cancel/Save/esc to dismiss
+        modal(width: 480) {
             VStack(spacing: 0) {
                 HStack {
                     Button("Cancel") { ctrl.cancelEdit() }
@@ -106,14 +150,12 @@ struct DrawerView: View {
                     Button("Save") { ctrl.saveEdit() }
                         .keyboardShortcut(.return, modifiers: .command)
                         .buttonStyle(.borderedProminent)
+                        .disabled(state.editTextIsBlank)
                 }
                 .controlSize(.large)
                 .padding(12)
 
-                TextEditor(text: $state.editText)
-                    .font(.system(size: 14))
-                    .scrollContentBackground(.hidden)
-                    .focused($editorFocused)
+                PlainTextEditor(text: $state.editText, onCancel: { ctrl.cancelEdit() })
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06)))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.10)))
@@ -125,11 +167,7 @@ struct DrawerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
-            .frame(width: 480, height: 300)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.13)))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.12)))
-            .shadow(radius: 30)
-            .onAppear { DispatchQueue.main.async { editorFocused = true } }
+            .frame(height: 300)
         }
     }
 
@@ -209,7 +247,8 @@ struct DrawerView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .font(.system(size: 14))
-            PanelTextField(text: $state.query, placeholder: "Search \(state.currentBoard?.name ?? "Clipboard")…")
+            PanelTextField(text: $state.query, placeholder: "Search \(state.currentBoard?.name ?? "Clipboard")…",
+                           onFocus: { ctrl.searchFieldFocused() })
             Button { state.searchOpen = false; state.query = "" } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 14))
@@ -263,7 +302,7 @@ struct DrawerView: View {
                 scrolledID = state.items[state.selection].id
             }
         }
-        .onChange(of: state.shownTick) { scrolledID = state.items.first?.id }
+        .onChange(of: state.scrollResetTick) { scrolledID = state.items.first?.id }
     }
 
     @ViewBuilder
@@ -359,7 +398,7 @@ struct BoardChip: View {
                 }
             }
             Divider()
-            Button("Delete Pinboard", role: .destructive) { ctrl.deleteBoard(board.id) }
+            Button("Delete Pinboard…", role: .destructive) { ctrl.requestDeleteBoard(board.id) }
         }
     }
 }
@@ -401,6 +440,7 @@ struct PanelTextField: NSViewRepresentable {
     var selectsAllOnFocus = false
     var onSubmit: () -> Void = {}
     var onCancel: () -> Void = {}
+    var onFocus: () -> Void = {}
 
     func makeNSView(context: Context) -> AutoFocusTextField {
         let field = AutoFocusTextField()
@@ -413,12 +453,14 @@ struct PanelTextField: NSViewRepresentable {
         field.cell?.wraps = false
         field.font = .systemFont(ofSize: 15)
         field.selectsAllOnFocus = selectsAllOnFocus
+        field.onFocus = onFocus
         field.delegate = context.coordinator
         return field
     }
 
     func updateNSView(_ field: AutoFocusTextField, context: Context) {
         context.coordinator.parent = self
+        field.onFocus = onFocus
         if field.stringValue != text { field.stringValue = text }
         field.placeholderString = placeholder
     }
@@ -461,6 +503,7 @@ struct PanelTextField: NSViewRepresentable {
 
 final class AutoFocusTextField: NSTextField {
     var selectsAllOnFocus = false
+    var onFocus: () -> Void = {}
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -477,6 +520,71 @@ final class AutoFocusTextField: NSTextField {
             // makeFirstResponder selects all; move the caret to the end instead.
             let end = (stringValue as NSString).length
             currentEditor()?.selectedRange = NSRange(location: end, length: 0)
+        }
+        onFocus()
+    }
+}
+
+/// The ⌘E editor. Not SwiftUI's TextEditor: that's an NSTextView with the system's smart
+/// quotes, dashes, text replacement and autocorrect on, which would quietly rewrite a
+/// snippet ("x" → “x”, -- → —). A clipboard editor must keep exactly what's typed.
+struct PlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var onCancel: () -> Void
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let textView = FocusingTextView()
+        textView.delegate = context.coordinator
+        textView.string = text
+        textView.font = .systemFont(ofSize: 14)
+        textView.textColor = .labelColor
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.smartInsertDeleteEnabled = false   // adds/removes spaces around pasted words
+        // Wrap to the width, grow downward, scroll.
+        textView.autoresizingMask = [.width]
+        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = true
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.documentView = textView
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        if let textView = scroll.documentView as? NSTextView, textView.string != text { textView.string = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: PlainTextEditor
+        init(parent: PlainTextEditor) { self.parent = parent }
+
+        func textDidChange(_ note: Notification) {
+            if let textView = note.object as? NSTextView { parent.text = textView.string }
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            parent.onCancel()   // esc
+            return true
+        }
+    }
+
+    final class FocusingTextView: NSTextView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // Next turn: SwiftUI is still mid-update when it inserts us.
+            DispatchQueue.main.async { [weak self] in self?.window?.makeFirstResponder(self) }
         }
     }
 }

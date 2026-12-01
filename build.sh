@@ -14,7 +14,9 @@ cp Info.plist "$APP/Contents/Info.plist"
 # ad-hoc signature changes every build, so the grant is lost on each rebuild; signing
 # with a stable certificate (README › Accessibility permission) keeps it.
 IDENTITY="${PASTEY_SIGN_IDENTITY:--}"
-codesign --force --sign "$IDENTITY" "$APP"
+# Hardened runtime: no other process can inject code into Pastey and borrow its
+# Accessibility permission (which can type into any app). Needs no entitlements.
+codesign --force --options runtime --sign "$IDENTITY" "$APP"
 echo "Built $APP"
 if [[ "$IDENTITY" == "-" ]]; then
     echo "Note: ad-hoc signed, so macOS forgets Pastey's Accessibility permission on every"

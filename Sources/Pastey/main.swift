@@ -3,9 +3,16 @@ import SwiftUI
 import Carbon.HIToolbox
 
 // Dev helpers: `Pastey --toggle` opens/closes the running instance's drawer,
-// `Pastey --snapshot` writes its rendered view to /tmp/pastey-panel.png.
+// `Pastey --snapshot` writes its rendered view to pastey-panel.png next to the database.
+// Off unless opted in (`defaults write com.marclamy.pastey devHooks -bool YES`): any
+// process can post these notifications, and a snapshot is a picture of your history.
+let devHooks = "devHooks"
 for (arg, name) in [("--toggle", "toggle"), ("--snapshot", "snapshot"), ("--settings", "settings")]
 where CommandLine.arguments.contains(arg) {
+    guard UserDefaults.standard.bool(forKey: devHooks) else {
+        print("Dev hooks are off. Turn them on, then relaunch Pastey:\n  defaults write com.marclamy.pastey \(devHooks) -bool YES")
+        exit(1)
+    }
     // `--snapshot --board Prompts` snapshots that tab.
     var info: [String: String] = [:]
     if let i = CommandLine.arguments.firstIndex(of: "--board"),
@@ -22,10 +29,11 @@ where CommandLine.arguments.contains(arg) {
         Notification.Name("com.marclamy.pastey.\(name)"),
         object: nil, userInfo: info, deliverImmediately: true
     )
+    if name != "toggle" { print(DB.supportDir.appendingPathComponent("pastey-\(name == "snapshot" ? "panel" : name).png").path) }
     exit(0)
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let watcher = ClipboardWatcher()
     var panelController: PanelController!
     var statusItem: NSStatusItem?
@@ -34,8 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var showItem: NSMenuItem?
     var settingsWindow: NSWindow?
     var pauseTimer: Timer?
+    private var appBeforeSettings: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installEditMenu()
         _ = DB.shared // open + migrate up-front, not lazily mid-use
         DB.shared.regenerateThumbnailsIfNeeded()
         panelController = PanelController(watcher: watcher)
@@ -43,6 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let settings = AppSettings.shared
         settings.onMenuBarChange = { [weak self] visible in self?.setMenuBarVisible(visible) }
         settings.onShortcutChange = { [weak self] in self?.applyShortcut() ?? false }
+        settings.onRecordingShortcut = { [weak self] recording in
+            if recording { self?.hotKey?.unregister() } else { self?.applyShortcut() }
+        }
         DB.shared.pruneHistory(olderThan: settings.keepHistory.seconds) // enforce retention at launch
 
         watcher.onCapture = { [weak self] in
@@ -70,6 +83,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.applyShortcut() }
         }
 
+        if UserDefaults.standard.bool(forKey: devHooks) { installDevHooks() }
+        if settings.showInMenuBar { setupStatusItem() }
+    }
+
+    /// The `--toggle` / `--snapshot` / `--settings` receivers (see the top of this file).
+    private func installDevHooks() {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.marclamy.pastey.toggle"),
             object: nil, queue: .main
@@ -100,22 +119,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Dev loop: `Pastey --settings` opens Settings and renders it to
-        // /tmp/pastey-settings.png (same no-permission cacheDisplay trick as --snapshot).
+        // pastey-settings.png (same no-permission cacheDisplay trick as --snapshot).
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.marclamy.pastey.settings"),
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.openSettings()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                guard let view = self?.settingsWindow?.contentView,
-                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-                view.cacheDisplay(in: view.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?
-                    .write(to: URL(fileURLWithPath: "/tmp/pastey-settings.png"))
+                if let view = self?.settingsWindow?.contentView { writeSnapshot(of: view, to: "pastey-settings.png") }
             }
         }
+    }
 
-        if settings.showInMenuBar { setupStatusItem() }
+    /// Accessory apps show a menu bar only while Settings is frontmost, but AppKit still
+    /// sends ⌘C/⌘V/⌘X/⌘A/⌘Z in text fields through the main menu's key equivalents:
+    /// without these, they do nothing in search, board rename or the ⌘E editor. The first
+    /// item is always shown as the app menu. Quit has no ⌘Q: with the panel open over
+    /// another app, ⌘Q is meant for that app.
+    private func installEditMenu() {
+        func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let submenu = NSMenu(title: title)
+            items.forEach(submenu.addItem)
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            return item
+        }
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        let main = NSMenu()
+        main.addItem(menu("Pastey", [
+            settingsItem,
+            .separator(),
+            NSMenuItem(title: "Quit Pastey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""),
+        ]))
+        main.addItem(menu("File", [
+            NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"),
+        ]))
+        main.addItem(menu("Edit", [
+            NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"),
+            NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"),
+            .separator(),
+            NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
+            NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
+            NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
+            NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
+        ]))
+        NSApp.mainMenu = main
     }
 
     private func setupStatusItem() {
@@ -224,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenSettings() { openSettings() }
 
     func openSettings() {
+        if !NSApp.isActive { appBeforeSettings = NSWorkspace.shared.frontmostApplication }
         if settingsWindow == nil {
             let w = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
@@ -235,11 +285,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.appearance = NSAppearance(named: .darkAqua) // match the dark drawer
             w.center()
             w.contentView = NSHostingView(rootView: SettingsView())
+            w.delegate = self
             settingsWindow = w
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         settingsWindow?.orderFrontRegardless() // accessory apps won't front reliably otherwise
+    }
+
+    /// Settings closed: hand focus back to the app the user came from. Left active with
+    /// no window, Pastey would keep it, and the panel's paste would have nowhere to go.
+    func windowWillClose(_ notification: Notification) {
+        appBeforeSettings?.activate()
+        appBeforeSettings = nil
     }
 
     @objc private func clearHistory() {

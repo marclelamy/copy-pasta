@@ -42,7 +42,7 @@ enum GlassStyle: Int, CaseIterable {
 }
 
 /// The app's one preferences store — UserDefaults-backed, observable for SwiftUI.
-/// Side effects live in the `didSet`s (login item, DB prune) or fire the callback
+/// Side effects live in the `didSet`s (login item) or fire the callback
 /// seams (`onMenuBarChange`/`onShortcutChange`) that AppDelegate wires at launch,
 /// so this type stays free of a hard dependency on AppDelegate.
 final class AppSettings: ObservableObject {
@@ -51,10 +51,13 @@ final class AppSettings: ObservableObject {
     var onMenuBarChange: ((Bool) -> Void)?
     /// Re-registers the global hotkey with the current shortcut; false if another app holds it.
     var onShortcutChange: (() -> Bool)?
+    /// Settings' recorder started (true) or stopped (false) listening: the hotkey is off
+    /// meanwhile, so pressing the current shortcut reaches the recorder.
+    var onRecordingShortcut: ((Bool) -> Void)?
 
     // Guards: SwiftUI can re-assign a binding its current value, which would re-run
     // these side effects (re-register login item + its macOS toast, rebuild the
-    // status item, re-prune) on every settings open. Only act on a real change.
+    // status item) on every settings open. Only act on a real change.
     @Published var openAtLogin: Bool { didSet { if openAtLogin != oldValue { syncLoginItem() } } }
     @Published var showInMenuBar: Bool { didSet {
         d.set(showInMenuBar, forKey: Keys.menuBar)
@@ -64,10 +67,9 @@ final class AppSettings: ObservableObject {
     /// Enter / double-click pastes into the frontmost app (needs Accessibility), not just copies.
     @Published var pasteDirectly: Bool { didSet { d.set(pasteDirectly, forKey: Keys.pasteDirectly) } }
     @Published var glassStyle: GlassStyle { didSet { d.set(glassStyle.rawValue, forKey: Keys.glassStyle) } }
-    @Published var keepHistory: KeepHistory { didSet {
-        d.set(keepHistory.rawValue, forKey: Keys.keepHistory)
-        if keepHistory != oldValue { DB.shared.pruneHistory(olderThan: keepHistory.seconds) }
-    } }
+    /// Not pruned here: the Settings slider prunes when it commits a new value, and
+    /// launch and each copy prune too.
+    @Published var keepHistory: KeepHistory { didSet { d.set(keepHistory.rawValue, forKey: Keys.keepHistory) } }
 
     // Shortcut is mutated only through setShortcut/resetShortcut so its three parts
     // stay consistent and the hotkey is only re-registered with all three in place.
@@ -156,6 +158,9 @@ final class AppSettings: ObservableObject {
             else { try SMAppService.mainApp.unregister() }
         } catch {
             plog("login item toggle failed: \(error)")
+            // Show what the system actually has, not what was asked for. Next turn: this
+            // runs inside openAtLogin's own didSet.
+            DispatchQueue.main.async { self.openAtLogin = SMAppService.mainApp.status == .enabled }
         }
     }
 }
@@ -186,4 +191,7 @@ let specialKeyNames: [UInt32: String] = [
     UInt32(kVK_End):          "↘",
     UInt32(kVK_PageUp):       "⇞",
     UInt32(kVK_PageDown):     "⇟",
+    UInt32(kVK_F1): "F1", UInt32(kVK_F2): "F2", UInt32(kVK_F3): "F3", UInt32(kVK_F4): "F4",
+    UInt32(kVK_F5): "F5", UInt32(kVK_F6): "F6", UInt32(kVK_F7): "F7", UInt32(kVK_F8): "F8",
+    UInt32(kVK_F9): "F9", UInt32(kVK_F10): "F10", UInt32(kVK_F11): "F11", UInt32(kVK_F12): "F12",
 ]

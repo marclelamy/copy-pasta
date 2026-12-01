@@ -100,6 +100,7 @@ private struct GeneralPane: View {
     @ObservedObject private var settings = AppSettings.shared
     // Nothing notifies us when the user flips the switch in System Settings; poll.
     @State private var accessibilityGranted = Paster.isTrusted
+    @State private var keepDraft: Double?   // Keep History knob mid-drag
     private let accessibilityPoll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -118,14 +119,16 @@ private struct GeneralPane: View {
                 SettingRow(title: "Sound effects") {
                     Toggle("", isOn: $settings.soundEffects).labelsHidden().toggleStyle(.switch)
                 }
-                RowDivider()
-                SettingRow(title: "Liquid Glass") {
-                    Picker("", selection: $settings.glassStyle) {
-                        ForEach(GlassStyle.allCases, id: \.self) { Text($0.label).tag($0) }
+                if #available(macOS 26, *) {   // Liquid Glass doesn't exist before; the setting would do nothing
+                    RowDivider()
+                    SettingRow(title: "Liquid Glass") {
+                        Picker("", selection: $settings.glassStyle) {
+                            ForEach(GlassStyle.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
                 }
             }
 
@@ -158,18 +161,25 @@ private struct GeneralPane: View {
                 SectionLabel(text: "Keep History")
                 Card {
                     VStack(spacing: 12) {
-                        Slider(value: keepBinding, in: 0...4, step: 1)
+                        Slider(value: keepBinding, in: 0...4, step: 1, onEditingChanged: { editing in
+                            if editing { keepDraft = Double(settings.keepHistory.rawValue) }
+                            else if let v = keepDraft { keepDraft = nil; commitKeep(v) }
+                        })
                         HStack(spacing: 0) {
                             ForEach(KeepHistory.allCases, id: \.self) { k in
                                 Text(k.label)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(k == settings.keepHistory ? Color.primary : Color.secondary)
+                                    .foregroundStyle(Double(k.rawValue) == keepBinding.wrappedValue ? Color.primary : Color.secondary)
                                     .frame(maxWidth: .infinity, alignment: edgeAlignment(k))
                             }
                         }
                     }
                     .padding(16)
                 }
+                Text("Clipboard history keeps up to \(DB.historyCap.formatted()) items, even on Forever. Pinned items are never removed.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 0)
@@ -185,11 +195,19 @@ private struct GeneralPane: View {
         }
     }
 
+    /// While dragging, the knob moves here only; the setting changes (and prunes) on
+    /// release. Setting it at each step passed would let a copy made mid-drag prune at
+    /// whatever the knob was crossing, e.g. Day on the way to Week.
     private var keepBinding: Binding<Double> {
         Binding(
-            get: { Double(settings.keepHistory.rawValue) },
-            set: { settings.keepHistory = KeepHistory(rawValue: Int($0.rounded())) ?? .month }
+            get: { keepDraft ?? Double(settings.keepHistory.rawValue) },
+            set: { if keepDraft != nil { keepDraft = $0 } else { commitKeep($0) } }   // else: arrow keys, one step each
         )
+    }
+
+    private func commitKeep(_ value: Double) {
+        settings.keepHistory = KeepHistory(rawValue: Int(value.rounded())) ?? .month
+        DB.shared.pruneHistory(olderThan: settings.keepHistory.seconds)
     }
 }
 
@@ -219,7 +237,7 @@ private struct ShortcutsPane: View {
                 warning("\(settings.shortcutGlyphs) is already used by another app (Paste, Maccy, …), so it won't open Pastey. Quit that app or record a different shortcut.")
             }
 
-            Text("Activate Pastey is rebindable — click the field, then press the keys you want (needs a modifier; esc cancels). Edit Text (⌘E) works on the selected item while the panel is open.")
+            Text("Activate Pastey is rebindable: click the field, then press the new shortcut (esc cancels). It needs ⌃, or ⌘ plus another modifier, so it can't take over typing or app commands like ⌘C. Edit Text (⌘E) works on the selected item while the panel is open.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -261,7 +279,12 @@ struct ShortcutRecorder: NSViewRepresentable {
 final class RecorderView: NSView {
     private let label = NSTextField(labelWithString: "")
     private var monitor: Any?
-    private var recording = false { didSet { refresh() } }
+    private var resignKeyObserver: Any?
+    private var recording = false { didSet {
+        refresh()
+        if recording != oldValue { AppSettings.shared.onRecordingShortcut?(recording) }
+    } }
+    private var hint: String? { didSet { refresh() } }   // why the last combo was refused
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -288,13 +311,22 @@ final class RecorderView: NSView {
     // A local key-down monitor is the reliable way to capture inside a SwiftUI-hosted
     // view: it sees every key-down (incl. ⌘ combos, which would otherwise fire as
     // key equivalents / paste) BEFORE dispatch, and returning nil consumes them so
-    // nothing leaks to whatever app is frontmost while recording.
+    // nothing leaks to whatever app is frontmost while recording. It sees the whole
+    // app's keys, though, so it only takes this window's.
     override func becomeFirstResponder() -> Bool {
+        stopMonitor()
         recording = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self, self.recording else { return event }
+            guard let self, self.recording, event.window === self.window else { return event }
             self.record(event)
             return nil
+        }
+        // A background window keeps its first responder, so without this the recorder
+        // would stay armed after Settings closes or ⇧⌘V opens the panel.
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.window?.makeFirstResponder(nil)
         }
         return true
     }
@@ -302,14 +334,19 @@ final class RecorderView: NSView {
     override func resignFirstResponder() -> Bool {
         stopMonitor()
         recording = false
+        hint = nil
         return true
     }
 
     private func stopMonitor() {
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+        if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver); self.resignKeyObserver = nil }
     }
 
-    deinit { stopMonitor() }
+    deinit {
+        stopMonitor()
+        if recording { AppSettings.shared.onRecordingShortcut?(false) }   // never leave the hotkey off
+    }
 
     private func record(_ event: NSEvent) {
         if Int(event.keyCode) == kVK_Escape {          // cancel, keep current
@@ -317,7 +354,10 @@ final class RecorderView: NSView {
             return
         }
         let modifiers = carbonModifiers(event.modifierFlags)
-        guard modifiers != 0 else { NSSound.beep(); return }   // ignore bare keys, stay recording
+        // A global hotkey takes the combo from every app. Without ⌘ or ⌃ it would eat
+        // typing (⇧A, ⌥E); plain ⌘+key belongs to app commands (⌘C, ⌘V, ⌘W). Stay recording.
+        if modifiers & UInt32(cmdKey | controlKey) == 0 { hint = "Add ⌘ or ⌃"; NSSound.beep(); return }
+        if modifiers == UInt32(cmdKey) { hint = "Add ⇧, ⌥ or ⌃"; NSSound.beep(); return }
         let saved = AppSettings.shared.setShortcut(
             keyCode: UInt32(event.keyCode),
             modifiers: modifiers,
@@ -329,7 +369,7 @@ final class RecorderView: NSView {
 
     func refresh() {
         layer?.borderColor = (recording ? NSColor.controlAccentColor : NSColor.white.withAlphaComponent(0.15)).cgColor
-        label.stringValue = recording ? "Type shortcut…" : AppSettings.shared.shortcutGlyphs
+        label.stringValue = recording ? (hint ?? "Type shortcut…") : AppSettings.shared.shortcutGlyphs
         label.textColor = recording ? .secondaryLabelColor : .labelColor
     }
 
@@ -344,8 +384,9 @@ final class RecorderView: NSView {
 
     private func keyLabel(for event: NSEvent) -> String {
         if let special = specialKeyNames[UInt32(event.keyCode)] { return special }
-        if let ch = event.charactersIgnoringModifiers,
-           let scalar = ch.unicodeScalars.first, scalar.value >= 0x20 {
+        // No modifiers at all: charactersIgnoringModifiers still applies ⇧ (⇧⌘2 → "@").
+        if let ch = event.characters(byApplyingModifiers: []),
+           let scalar = ch.unicodeScalars.first, scalar.value >= 0x20, !(0xF700...0xF8FF).contains(scalar.value) {
             return ch.uppercased()
         }
         return "key\(event.keyCode)"

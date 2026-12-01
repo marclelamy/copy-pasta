@@ -1,6 +1,15 @@
 import AppKit
 import SwiftUI
 
+/// An in-panel "are you sure?" before a destructive action.
+struct Confirmation: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    var dot: Color?          // the board's color, when it's about a board
+    let perform: () -> Void
+}
+
 final class DrawerState: ObservableObject {
     static let pageSize = 200
 
@@ -8,7 +17,7 @@ final class DrawerState: ObservableObject {
     @Published var items: [ClipItem] = []
     @Published var selection = 0           // the cursor (where shift extends from moves)
     @Published var selectedIndices: Set<Int> = [0]
-    @Published var shownTick = 0
+    @Published var scrollResetTick = 0     // bumped to scroll the cards back to the first
     @Published var boards: [Board] = []
     @Published var currentBoardID: Int64?
     @Published var searchOpen = false
@@ -16,6 +25,7 @@ final class DrawerState: ObservableObject {
     @Published var editingItem: ClipItem?     // non-nil while the text editor is open
     @Published var editText = ""
     @Published var renamingBoardID: Int64?    // board chip showing its inline name field
+    @Published var confirmation: Confirmation?   // non-nil while a "Delete …?" is asking
 
     private var anchor = 0                  // fixed end of a shift-extended range
     private var hasMore = false             // more rows past the loaded pages
@@ -29,6 +39,8 @@ final class DrawerState: ObservableObject {
     var isRenaming: Bool { renamingBoardID != nil && !searchOpen }
 
     var lastIndex: Int { max(0, items.count - 1) }
+
+    var editTextIsBlank: Bool { editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// Items in the current selection, in display order.
     var selectedItems: [ClipItem] {
@@ -49,16 +61,25 @@ final class DrawerState: ObservableObject {
     }
 
     /// Re-query the current board + search. `keepPosition` (refreshes while the user
-    /// is mid-scroll) keeps the pages already loaded and the selected item; otherwise
-    /// start over at the top.
+    /// is mid-scroll) keeps the pages already loaded and the selection, by item, so a
+    /// copy landing at the top doesn't shift or collapse it; otherwise start over at the top.
     func reload(keepPosition: Bool = false) {
         boards = DB.shared.boards()
         if currentBoardID != nil, currentBoard == nil { currentBoardID = nil }
-        let selectedID = keepPosition && items.indices.contains(selection) ? items[selection].id : nil
+        let kept = keepPosition && items.indices.contains(selection) && items.indices.contains(anchor)
+            ? (cursor: items[selection].id, anchor: items[anchor].id) : nil
         let limit = keepPosition ? max(Self.pageSize, items.count) : Self.pageSize
         items = DB.shared.recent(boardID: currentBoardID, matching: query, limit: limit)
         hasMore = items.count == limit
-        selectSingle(selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0)
+        if let kept, let cursor = items.firstIndex(where: { $0.id == kept.cursor }) {
+            anchor = items.firstIndex { $0.id == kept.anchor } ?? cursor
+            extend(to: cursor)
+        } else {
+            selectSingle(0)
+        }
+        // The selection may already be 0 (no change to scroll on) while the user has
+        // scrolled away: bring the first card back into view explicitly.
+        if !keepPosition { scrollResetTick += 1 }
     }
 
     /// Next page, as scrolling or arrowing nears the end of what's loaded.
@@ -85,6 +106,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var lastToggle = Date.distantPast
     private var lastClick: (id: Int64, at: Date, location: NSPoint)?
     private var askedForAccessibility = false
+    private var pendingKeys: [NSEvent] = []   // typed to open search, replayed once its field has focus
+    private var targetApp: NSRunningApplication?   // frontmost when the panel opened: where a paste goes
 
     init(watcher: ClipboardWatcher) {
         self.watcher = watcher
@@ -123,13 +146,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard !isVisible else { return }
         state.query = ""
         state.searchOpen = false
-        state.editingItem = nil
+        state.confirmation = nil
         state.renamingBoardID = nil
         state.reload()
-        state.shownTick += 1
 
-        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
-        plog("show (front=\(front))")
+        targetApp = NSWorkspace.shared.frontmostApplication
+        plog("show (front=\(targetApp?.localizedName ?? "?"))")
 
         // Anchor to the screen the user is working on (the one with keyboard
         // focus) — not the mouse, which drifts and made the panel jump around.
@@ -137,7 +159,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
         let frame = NSRect(x: vf.minX + 8, y: vf.minY + 8, width: vf.width - 16, height: 352)
 
-        addKeyMonitor()
+        if state.editingItem == nil { addKeyMonitor() }   // an edit left open last time has the keys
         panel.setFrame(frame.offsetBy(dx: 0, dy: -30), display: false)
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
@@ -149,10 +171,14 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// An open ⌘E edit stays as typed (clicking away to copy something into it is
+    /// normal) and is there when the panel next opens; a board name being typed is saved.
     func hide() {
         removeKeyMonitor()
-        state.editingItem = nil     // discard any in-progress edit
-        state.renamingBoardID = nil // …or board rename
+        pendingKeys = []
+        commitRename()
+        state.renamingBoardID = nil
+        state.confirmation = nil
         panel.orderOut(nil)
     }
 
@@ -178,11 +204,16 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// everything else falls through.
     private func handleKey(_ event: NSEvent) -> NSEvent? {
         if state.isRenaming { return event }   // the board name field gets every key
+        // Mid-composition (an input method, or a dead key like ^ before e): Return, esc
+        // and arrows belong to the composer, not the cards.
+        if (panel.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
         let cmd = event.modifierFlags.contains(.command)
         let shift = event.modifierFlags.contains(.shift)
+        let letter = cmd ? Self.commandLetter(event) : nil
         let searchHasFocus = panel.firstResponder is NSText  // the search field's editor
         switch event.keyCode {
         case 53: // esc — close search first if open, else dismiss the panel
+            pendingKeys = []
             if state.searchOpen {
                 state.searchOpen = false
                 state.query = ""
@@ -208,21 +239,29 @@ final class PanelController: NSObject, NSWindowDelegate {
         case 124: // right
             state.selectSingle(min(state.lastIndex, state.selection + 1))
             return nil
-        case 36: // return — paste the whole selection
+        case 36, 76: // return, keypad enter — paste the whole selection
             commitSelection()
             return nil
         case 51 where cmd && !state.searchOpen: // cmd+delete — delete the selection (in search: edits the query)
             deleteSelection()
             return nil
-        case 14 where cmd: // cmd+E — edit the selected item's text
+        case _ where letter == "e": // cmd+E — edit the selected item's text
             beginEditing()
             return nil
-        case 3 where cmd: // cmd+F — search (already open: take focus back)
+        case _ where letter == "w": // cmd+W — close, like any window
+            hide()
+            return nil
+        case _ where letter == "f": // cmd+F — search (already open: take focus back)
             state.searchOpen = true
             searchField()?.takeFocus()
             return nil
         default:
             if searchHasFocus { return event }
+            // Still waiting for the field that the first key opened: queue behind it.
+            if !pendingKeys.isEmpty, Self.isTypingKey(event) {
+                pendingKeys.append(event)
+                return nil
+            }
             // Search is open but its field lost focus (e.g. to the ⌘E editor): give it
             // focus back before this key is dispatched, so the key lands in the field.
             if let field = searchField() {
@@ -231,6 +270,15 @@ final class PanelController: NSObject, NSWindowDelegate {
             }
             return typeToSearch(event) ? nil : event
         }
+    }
+
+    /// ⌘-letters by character, like menu shortcuts: key codes are QWERTY positions, so on
+    /// AZERTY keyCode 13 (QWERTY W) is Z and ⌘Z would close the panel. Layouts with no
+    /// Latin letters (Cyrillic, Greek…) fall back to the QWERTY position, as menus do.
+    private static func commandLetter(_ event: NSEvent) -> String? {
+        if let typed = event.charactersIgnoringModifiers?.lowercased(),
+           typed.count == 1, typed.first!.isASCII { return typed }
+        return [14: "e", 13: "w", 3: "f"][event.keyCode]
     }
 
     /// The search field, if search is open. It's then the panel's only AutoFocusTextField
@@ -248,18 +296,33 @@ final class PanelController: NSObject, NSWindowDelegate {
         return nil
     }
 
-    /// A printable keystroke while the search field doesn't have focus opens search
-    /// with it as the query. The field then takes focus (caret after the text), and
-    /// later keystrokes go straight to it.
+    /// A typing keystroke while the search field doesn't have focus opens search. The
+    /// key itself is held until the field has focus, then replayed into it — so a dead
+    /// key (^ then e → ê) or an input method composes there as in any text field.
     private func typeToSearch(_ event: NSEvent) -> Bool {
         guard event.modifierFlags.isDisjoint(with: [.command, .control]),
-              let chars = event.characters, !chars.isEmpty,
-              !(chars == " " && state.query.isEmpty),
-              chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F && !(0xF700...0xF8FF).contains($0.value) })
+              Self.isTypingKey(event),
+              !(event.charactersIgnoringModifiers == " " && state.query.isEmpty)
         else { return false }
+        pendingKeys.append(event)
         state.searchOpen = true
-        state.query += chars
         return true
+    }
+
+    /// Printable keys, and dead keys (they carry no characters yet); not arrows,
+    /// function keys, tab or delete.
+    private static func isTypingKey(_ event: NSEvent) -> Bool {
+        (event.charactersIgnoringModifiers ?? "").unicodeScalars.allSatisfy {
+            $0.value >= 0x20 && $0.value != 0x7F && !(0xF700...0xF8FF).contains($0.value)
+        }
+    }
+
+    /// The search field took focus: type the keys that opened it.
+    func searchFieldFocused() {
+        let keys = pendingKeys
+        pendingKeys = []
+        // At the front of the queue, ahead of anything typed since, in their original order.
+        for key in keys.reversed() { NSApp.postEvent(key, atStart: true) }
     }
 
     // MARK: - Actions (also called from DrawerView)
@@ -270,6 +333,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// by screen position, not by the card under it: the first click scrolls its card to
     /// the center, so by then a neighbouring card may have slid under the pointer.
     func cardClicked(at index: Int) {
+        commitRename()   // first: saving the name reloads the cards
         guard state.items.indices.contains(index) else { return }
         let now = Date()
         let location = NSEvent.mouseLocation
@@ -307,10 +371,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     private func deliver(_ items: [ClipItem], andPaste: Bool) {
         guard !items.isEmpty else { return }
         if items.count == 1 {
-            DB.shared.copyToPasteboard(items[0])
+            guard DB.shared.copyToPasteboard(items[0]) else { return }   // don't ⌘V the old clipboard
             if !watcher.isPaused { DB.shared.bumpToHistory(items[0]) }
         } else {
             let text = items.compactMap(Self.textRepresentation).joined(separator: "\n\n")
+            guard !text.isEmpty else {   // only images: no text to join, keep the clipboard
+                NSSound.beep()
+                return
+            }
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -332,8 +400,13 @@ final class PanelController: NSObject, NSWindowDelegate {
             }
             return
         }
-        // A beat for the panel to order out so keyboard focus is back in that app.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { Paster.pasteIntoFrontApp() }
+        // A beat for the panel to order out so keyboard focus is back in that app. Only
+        // if it still is that app: the ⌘V mustn't land wherever focus went meanwhile.
+        let target = targetApp?.processIdentifier
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard let target, NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { return }
+            Paster.pasteIntoFrontApp()
+        }
     }
 
     private static func textRepresentation(_ item: ClipItem) -> String? {
@@ -344,13 +417,34 @@ final class PanelController: NSObject, NSWindowDelegate {
     func deleteSelection() {
         let items = state.selectedItems
         guard !items.isEmpty else { return }
-        let firstIndex = state.selectedIndices.min() ?? 0
-        items.forEach { DB.shared.delete($0) }
-        state.reload(keepPosition: true)
-        state.selectSingle(min(firstIndex, state.lastIndex))
+        delete(items, thenSelect: state.selectedIndices.min() ?? 0)
+    }
+
+    func deleteItem(_ item: ClipItem) {
+        delete([item], thenSelect: state.items.firstIndex { $0.id == item.id } ?? state.selection)
+    }
+
+    /// One history item goes at once, as in Paste. Several, or anything pinned, ask
+    /// first: a slip there loses more, or something kept on purpose.
+    private func delete(_ items: [ClipItem], thenSelect index: Int) {
+        let perform = { [weak self] in
+            guard let self else { return }
+            DB.shared.delete(items)
+            state.reload(keepPosition: true)
+            state.selectSingle(min(index, state.lastIndex))
+        }
+        guard items.count > 1 || state.currentBoard != nil else { return perform() }
+        let board = state.currentBoard
+        ask(Confirmation(
+            title: items.count == 1 ? "Delete this pinned item?" : "Delete \(items.count) items?",
+            message: (board.map { "\(items.count == 1 ? "It" : "They") will be removed from “\($0.name)”. " } ?? "")
+                + "This can’t be undone.",
+            dot: board?.color,
+            perform: perform))
     }
 
     func activateBoard(_ id: Int64?) {
+        commitRename()
         state.query = ""
         state.currentBoardID = id
         state.reload()
@@ -365,13 +459,19 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func createBoard() {
         let color = Board.presetColors[state.boards.count % Board.presetColors.count]
-        let board = DB.shared.createBoard(name: "Untitled", colorHex: color)
+        guard let board = DB.shared.createBoard(name: "Untitled", colorHex: color) else { return NSSound.beep() }
         activateBoard(board.id)
         state.renamingBoardID = board.id    // name it right away
     }
 
     func beginRename(_ id: Int64) {
         state.renamingBoardID = id
+    }
+
+    /// Clicking elsewhere in the panel keeps the typed name. SwiftUI taps don't take
+    /// focus, so end editing by hand; the field reports it, and finishRename saves.
+    private func commitRename() {
+        if state.isRenaming { panel.makeFirstResponder(nil) }
     }
 
     /// From the inline name field: Return/click-away commits, Esc passes nil. Ignores
@@ -394,7 +494,36 @@ final class PanelController: NSObject, NSWindowDelegate {
         state.reload(keepPosition: true)
     }
 
-    func deleteBoard(_ id: Int64) {
+    /// An empty board goes at once; otherwise ask first.
+    func requestDeleteBoard(_ id: Int64) {
+        guard let board = state.boards.first(where: { $0.id == id }) else { return }
+        let n = DB.shared.itemCount(boardID: id)
+        guard n > 0 else { return deleteBoard(id) }
+        ask(Confirmation(
+            title: "Delete “\(board.name)”?",
+            message: "Its \(n == 1 ? "pinned item" : "\(n) pinned items") will be deleted. This can’t be undone.",
+            dot: board.color,
+            perform: { [weak self] in self?.deleteBoard(id) }))
+    }
+
+    /// Inside the panel: an alert is its own window, which would take key and close it.
+    private func ask(_ confirmation: Confirmation) {
+        commitRename()
+        state.confirmation = confirmation
+        removeKeyMonitor()   // esc / return go to the dialog's buttons
+    }
+
+    func confirm() {
+        guard let confirmation = state.confirmation else { return }
+        endModal()
+        confirmation.perform()
+    }
+
+    func cancelConfirmation() {
+        endModal()
+    }
+
+    private func deleteBoard(_ id: Int64) {
         DB.shared.deleteBoard(id)
         if state.renamingBoardID == id { state.renamingBoardID = nil }
         if state.currentBoardID == id {
@@ -411,7 +540,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func pinToNewBoard(_ item: ClipItem) {
         let color = Board.presetColors[state.boards.count % Board.presetColors.count]
-        let board = DB.shared.createBoard(name: "Untitled", colorHex: color)
+        guard let board = DB.shared.createBoard(name: "Untitled", colorHex: color) else { return NSSound.beep() }
         DB.shared.pin(item, to: board.id)
         state.reload(keepPosition: true)
         if !state.searchOpen { state.renamingBoardID = board.id }   // search hides the chips
@@ -422,19 +551,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     func snapshot() {
         if !isVisible { show() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
-            guard let view = panel.contentView,
-                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-            view.cacheDisplay(in: view.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?
-                .write(to: URL(fileURLWithPath: "/tmp/pastey-panel.png"))
+            if let view = panel.contentView { writeSnapshot(of: view, to: "pastey-panel.png") }
         }
-    }
-
-    func deleteItem(_ item: ClipItem) {
-        let index = state.items.firstIndex(of: item) ?? state.selection
-        DB.shared.delete(item)
-        state.reload(keepPosition: true)
-        state.selectSingle(min(index, state.lastIndex))
     }
 
     // MARK: - Ellipsis menu (routed to AppDelegate, which owns watcher/status/window)
@@ -470,18 +588,33 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func saveEdit() {
-        guard let item = state.editingItem else { return }
-        DB.shared.updateText(item, to: state.editText)
-        endEditing()
+        guard let item = state.editingItem, !state.editTextIsBlank else { return }
+        // Unchanged: keep the item as is (saving drops its rich text). Not saved: keep
+        // the editor open rather than lose the typing.
+        if state.editText != item.plainText, !DB.shared.updateText(item, to: state.editText) {
+            return NSSound.beep()
+        }
+        endModal()
         state.reload(keepPosition: true)    // keeps the edited card selected
     }
 
     func cancelEdit() {
-        endEditing()
+        endModal()
     }
 
-    private func endEditing() {
+    /// Close the editor or confirmation and give the cards their keys back.
+    private func endModal() {
         state.editingItem = nil
-        if isVisible { addKeyMonitor() }     // restore card navigation
+        state.confirmation = nil
+        if isVisible { addKeyMonitor() }
     }
+}
+
+/// Dev loop: render `view` to a PNG next to the database. Not /tmp: every account on
+/// the Mac can read files there, and a render of the cards shows clipboard history.
+func writeSnapshot(of view: NSView, to name: String) {
+    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    try? rep.representation(using: .png, properties: [:])?
+        .write(to: DB.supportDir.appendingPathComponent(name), options: .atomic)
 }
