@@ -63,6 +63,20 @@ final class DrawerState: ObservableObject {
         selectedIndices = Set(min(anchor, index)...max(anchor, index))
     }
 
+    /// ⌘-click: add the card to the selection, or take it out (never the last one), like Finder.
+    func toggle(_ index: Int) {
+        if showingRecordings { return selectSingle(index) }
+        if selectedIndices.contains(index) {
+            guard selectedIndices.count > 1 else { return }
+            selectedIndices.remove(index)
+            if selection == index { selection = selectedIndices.min() ?? index }
+        } else {
+            selectedIndices.insert(index)
+            selection = index
+        }
+        anchor = selection
+    }
+
     /// Re-query the current board + search. `keepPosition` (refreshes while the user
     /// is mid-scroll) keeps the pages already loaded and the selected item; otherwise
     /// start over at the top.
@@ -416,13 +430,17 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // MARK: - Actions (also called from DrawerView)
 
-    /// Card clicks: shift extends the selection, a double-click pastes. One tap gesture
-    /// plus our own double-click check, because SwiftUI's double+single tap pair holds
-    /// every single click back for the double-click interval. The second click is matched
+    /// Card clicks: shift extends the selection, ⌘ adds or removes one card, a double-click
+    /// pastes. One tap gesture plus our own double-click check, because SwiftUI's
+    /// double+single tap pair holds every single click back for the double-click interval. The second click is matched
     /// by screen position, not by the card under it: the first click scrolls its card to
     /// the center, so by then a neighbouring card may have slid under the pointer.
     func cardClicked(at index: Int) {
         guard state.items.indices.contains(index) else { return }
+        if NSEvent.modifierFlags.contains(.command) {   // quick ⌘-clicks never count as a double-click
+            lastClick = nil
+            return state.toggle(index)
+        }
         let now = Date()
         let location = NSEvent.mouseLocation
         if let last = lastClick, now.timeIntervalSince(last.at) < NSEvent.doubleClickInterval,

@@ -7,7 +7,7 @@ A clipboard history manager for macOS, an open-source take on [Paste.app](https:
 - **Clipboard history** — text, links, images and files; search covers all of it
 - **Boards** — organize snippets into pinboards (Prompts, Code, Useful Links, …)
 - **Quick paste** — `⇧⌘V` opens the panel; type to search, `Enter` pastes straight into the app you were in
-- **Multi-select** — `Shift`-click or `⇧←/→` a range, paste them all at once: the texts join into one (in order, blank line between), images and files come along as files, like a Finder copy
+- **Multi-select** — `Shift`-click or `⇧←/→` a range, `⌘`-click to add or remove one card, paste them all at once: the texts join into one (in order, blank line between), images and files come along as files, like a Finder copy
 - **Drag and drop** — drag a card into any app, or onto a pinboard tab to pin it
 - **Configurable retention** — keep history a day, week, month, year, or forever
 - **Copy Tricks** — select text and press `⌘C` twice to translate it (French ↔ English), three times to fix its typos. The result replaces the selection and lands on the clipboard; `⌘Z` undoes it
@@ -65,6 +65,7 @@ The panel slides up from the bottom of the screen, over the Dock, without taking
 - **`← →`** — move between cards; **`⌘← ⌘→`** — switch tabs
 - **`Enter`** / double-click — paste the selection into the app you were in
 - **`Shift`-click** / **`⇧← →`** — select a range to paste together
+- **`⌘`-click** — add a card to the selection, or take it out
 - **`⌘E`** — edit the selected text item; **`⌘⌫`** — delete the selection
 - **Drag a card** — into another app (an image lands as a file), or onto a pinboard tab to pin it (drags the whole selection if the card is part of one)
 - **Right-click a card** — paste, copy, pin to a board, delete
